@@ -1,0 +1,161 @@
+import AppKit
+import CryptoKit
+import Darwin
+import SystemConfiguration
+
+struct AWFlow {
+    let key: String
+    let peer: String
+    let peerPort: Int
+    let received: Double
+    let sent: Double
+}
+
+struct AWObservation {
+    let flows: [AWFlow]
+    let localReceived: Double?
+    let localSent: Double?
+    // Kernel counters for every non-loopback UDP socket, including wildcard
+    // sockets. A different dictionary rejects the calibration interval.
+    let udpCounters: [String: [Double]]
+}
+
+private struct SocketRow {
+    var key: String
+    var local: (host: String, port: Int)?
+    var remote: (host: String, port: Int)?
+    var interface: String
+    var state: String
+    var received: Double?
+    var sent: Double?
+}
+
+private func awCorePID() -> pid_t? {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.awcloud.client")
+    guard apps.count == 1, let app = apps.first, let bundle = app.bundleURL else { return nil }
+    let expected = bundle.appendingPathComponent("Contents/MacOS/AWCloudCore").resolvingSymlinksInPath().path
+    var pids = [pid_t](repeating: 0, count: 64)
+    let result = pids.withUnsafeMutableBytes { proc_listchildpids(app.processIdentifier, $0.baseAddress, Int32($0.count)) }
+    guard result > 0, result < pids.count else { return nil }
+    let candidates = pids.prefix(Int(result)).filter { child in
+        var path = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(child, &path, UInt32(path.count)) > 0 else { return false }
+        return String(cString: path) == expected
+    }
+    return candidates.count == 1 ? candidates.first : nil
+}
+
+private func endpoint(_ text: Substring, ipv6: Bool) -> (host: String, port: Int)? {
+    // nettop renders IPv6 as address.port and IPv4 as address:port.
+    let delimiter: Character = ipv6 && !text.contains("]") ? "." : ":"
+    guard let i = text.lastIndex(of: delimiter), let port = Int(text[text.index(after: i)...]),
+          (1...65535).contains(port) else { return nil }
+    let host = String(text[..<i]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    return (host, port)
+}
+
+private func awRows(_ pid: pid_t) -> [SocketRow]? {
+    let command = Process(), output = Pipe()
+    command.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+    command.arguments = ["-n", "-L", "1", "-p", String(pid), "-x", "-J", "interface,state,bytes_in,bytes_out"]
+    command.standardOutput = output
+    command.standardError = FileHandle.nullDevice
+    do { try command.run() } catch { return nil }
+    let bytes = output.fileHandleForReading.readDataToEndOfFile()
+    command.waitUntilExit()
+    guard command.terminationStatus == 0, let data = String(data: bytes, encoding: .utf8) else { return nil }
+    let lines = data.split(whereSeparator: \.isNewline)
+    guard let header = lines.first, lines.dropFirst().first?.hasPrefix("AWCloudCore.\(pid),") == true else { return nil }
+    let columns = header.split(separator: ",", omittingEmptySubsequences: false)
+    guard let i = columns.firstIndex(of: "interface"), let s = columns.firstIndex(of: "state"),
+          let r = columns.firstIndex(of: "bytes_in"), let w = columns.firstIndex(of: "bytes_out") else { return nil }
+    var rows = [SocketRow]()
+    for line in lines.dropFirst(2) {
+        let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+        guard fields.count > max(i,s,r,w), let key = fields.first else { return nil }
+        let ipv6 = key.hasPrefix("tcp6 ") || key.hasPrefix("udp6 ")
+        guard ipv6 || key.hasPrefix("tcp4 ") || key.hasPrefix("udp4 "),
+              let arrow = key.range(of: "<->") else { return nil }
+        let localText = key[key.index(key.startIndex, offsetBy: 5)..<arrow.lowerBound]
+        let local = endpoint(localText, ipv6: ipv6)
+        let remote = endpoint(key[arrow.upperBound...], ipv6: ipv6)
+        rows.append(SocketRow(key: String(key), local: local, remote: remote,
+                              interface: String(fields[i]), state: String(fields[s]),
+                              received: Double(fields[r]), sent: Double(fields[w])))
+    }
+    return rows
+}
+
+private func loopback(_ host: String) -> Bool {
+    if host == "localhost" || host == "::1" { return true }
+    let prefix = "::ffff:"
+    let candidate = host.hasPrefix(prefix) ? String(host.dropFirst(prefix.count)) : host
+    var address = in_addr()
+    return inet_pton(AF_INET, candidate, &address) == 1 && UInt32(bigEndian: address.s_addr) >> 24 == 127
+}
+
+// If ports are supplied, return a snapshot only when that same snapshot includes
+// the accepted proxy connection from this exact loopback source port.
+func awObservation(localPort: Int? = nil, proxyPort: Int? = nil) -> AWObservation? {
+    guard let pid = awCorePID(), let rows = awRows(pid) else { return nil }
+    var localReceived: Double?
+    var localSent: Double?
+    if localPort != nil || proxyPort != nil {
+        guard let localPort, let proxyPort else { return nil }
+        let accepted = rows.filter {
+            $0.key.hasPrefix("tcp") && $0.state == "Established" && $0.interface == "lo0"
+                && $0.local?.port == proxyPort && $0.local.map { loopback($0.host) } == true
+                && $0.remote?.port == localPort && $0.remote.map { loopback($0.host) } == true
+        }
+        guard accepted.count == 1, let socket = accepted.first,
+              let received = socket.received, let sent = socket.sent else { return nil }
+        localReceived = received
+        localSent = sent
+    }
+    var udp = [String: [Double]](), flows = [AWFlow]()
+    var tcpKeys = Set<String>()
+    for row in rows where row.interface != "lo0" {
+        if row.remote.map({ loopback($0.host) }) == true { continue }
+        guard row.state != "Listen" else { continue }
+        guard let received = row.received, let sent = row.sent,
+              received.isFinite, sent.isFinite, received >= 0, sent >= 0 else { return nil }
+        if row.key.hasPrefix("udp") {
+            let identifier = row.key + "|" + row.interface
+            guard udp[identifier] == nil else { return nil }
+            udp[identifier] = [received, sent]
+        } else {
+            guard let peer = row.remote, tcpKeys.insert(row.key).inserted else { return nil }
+            flows.append(AWFlow(key: row.key, peer: peer.host, peerPort: peer.port, received: received, sent: sent))
+        }
+    }
+    return AWObservation(flows: flows, localReceived: localReceived, localSent: localSent, udpCounters: udp)
+}
+
+func awExternalFlows(localPort: Int? = nil, proxyPort: Int? = nil) -> [AWFlow]? {
+    awObservation(localPort: localPort, proxyPort: proxyPort)?.flows
+}
+
+func awSession() -> (id: String, proxyPort: Int)? {
+    guard let pid = awCorePID(), let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any],
+          (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
+          let host = settings["HTTPSProxy"] as? String, loopback(host),
+          let port = settings["HTTPSPort"] as? Int, (1...65535).contains(port),
+          let rows = awRows(pid), rows.contains(where: { $0.state == "Listen" && $0.local?.port == port && $0.local.map { loopback($0.host) } == true })
+    else { return nil }
+    let prefs = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Preferences/com.awcloud.client.plist")
+    guard let data = try? Data(contentsOf: prefs),
+          let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let raw = plist["flutter.config"] as? String,
+          let config = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+          let current = config["currentProfileId"] as? String,
+          let profiles = config["profiles"] as? [[String: Any]],
+          let profile = profiles.first(where: { $0["id"] as? String == current }),
+          let map = profile["selectedMap"] as? [String: String], !map.isEmpty,
+          let clash = config["patchClashConfig"] as? [String: Any], let mode = clash["mode"] as? String,
+          ["rule","global"].contains(mode.lowercased()) else { return nil }
+    let identity: [String: Any] = ["pid": pid, "port": port, "profile": current, "map": map, "mode": mode]
+    guard let serialized = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else { return nil }
+    let fingerprint = SHA256.hash(data: serialized).map { String(format: "%02x", $0) }.joined()
+    return (fingerprint, port)
+}
