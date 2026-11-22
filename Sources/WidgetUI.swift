@@ -10,6 +10,7 @@ struct WidgetSnapshot {
     var downCapacity = "—"
     var total = "—"
     var busy = false
+    var retry = false
     var canTest = true
     var timestamp = ""
     var latencyDetail = "经代理到 Cloudflare 的 HTTPS 请求往返；不含握手"
@@ -395,7 +396,7 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
         timestamp.stringValue = snapshot.timestamp
         timestamp.toolTip = snapshot.timestamp
         let enabled = snapshot.canTest && !snapshot.busy
-        let title = snapshot.busy ? "测速中…" : "测 VPN 带宽"
+        let title = snapshot.busy ? "测速中…" : (snapshot.retry ? "重新测速" : "测 VPN 带宽")
         if testButton.isEnabled != enabled || testButton.title != title {
             testButton.isEnabled = enabled
             testButton.title = title

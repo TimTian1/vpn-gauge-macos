@@ -54,16 +54,65 @@ private func endpoint(_ text: Substring, ipv6: Bool) -> (host: String, port: Int
     return (host, port)
 }
 
+// Drain stdout while the child is running. Waiting for EOF first would leave
+// the statistics worker stuck forever if nettop stopped writing or exiting.
+func boundedOutput(_ command: Process, timeout: TimeInterval) -> Data? {
+    let budget = ProbeBudget.current
+    let deadline = min(ProcessInfo.processInfo.systemUptime + timeout, budget?.deadline ?? .infinity)
+    guard deadline.isFinite, deadline > ProcessInfo.processInfo.systemUptime, budget?.stopState == nil else { return nil }
+    let pipe = Pipe(), finished = DispatchSemaphore(value: 0)
+    command.standardOutput = pipe
+    command.standardError = FileHandle.nullDevice
+    command.terminationHandler = { _ in finished.signal() }
+    let fd = pipe.fileHandleForReading.fileDescriptor
+    let flags = fcntl(fd, F_GETFL)
+    guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return nil }
+    do { try command.run() } catch { return nil }
+    var exited = false
+    defer {
+        if !exited && command.isRunning {
+            // SIGKILL also handles a suspended reader. Foundation reaps the
+            // child via its termination handler even if kernel exit is delayed.
+            _ = Darwin.kill(command.processIdentifier, SIGKILL)
+            _ = finished.wait(timeout: .now() + 0.12)
+        }
+        try? pipe.fileHandleForReading.close()
+    }
+    var bytes = Data(), chunk = [UInt8](repeating: 0, count: 32 * 1024)
+    var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    while budget?.stopState == nil {
+        let left = deadline - ProcessInfo.processInfo.systemUptime
+        guard left > 0 else { return nil }
+        let ready = poll(&descriptor, 1, Int32(max(1, min(60, left * 1000))))
+        if ready < 0 && errno == EINTR { continue }
+        if ready == 0 { continue }
+        guard ready > 0, descriptor.revents & Int16(POLLNVAL | POLLERR) == 0 else { return nil }
+        let n = Darwin.read(fd, &chunk, chunk.count)
+        if n < 0 && (errno == EAGAIN || errno == EINTR) { continue }
+        guard n >= 0, bytes.count + n <= 4 * 1024 * 1024 else { return nil }
+        if n > 0 {
+            bytes.append(contentsOf: chunk.prefix(n))
+            continue
+        }
+        while budget?.stopState == nil {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return nil }
+            if finished.wait(timeout: .now() + min(0.05, remaining)) == .success {
+                exited = true
+                return command.terminationStatus == 0 ? bytes : nil
+            }
+        }
+        return nil
+    }
+    return nil
+}
+
 private func awRows(_ pid: pid_t) -> [SocketRow]? {
-    let command = Process(), output = Pipe()
+    let command = Process()
     command.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
     command.arguments = ["-n", "-L", "1", "-p", String(pid), "-x", "-J", "interface,state,bytes_in,bytes_out"]
-    command.standardOutput = output
-    command.standardError = FileHandle.nullDevice
-    do { try command.run() } catch { return nil }
-    let bytes = output.fileHandleForReading.readDataToEndOfFile()
-    command.waitUntilExit()
-    guard command.terminationStatus == 0, let data = String(data: bytes, encoding: .utf8) else { return nil }
+    guard let bytes = boundedOutput(command, timeout: 0.75),
+          let data = String(data: bytes, encoding: .utf8) else { return nil }
     let lines = data.split(whereSeparator: \.isNewline)
     guard let header = lines.first, lines.dropFirst().first?.hasPrefix("AWCloudCore.\(pid),") == true else { return nil }
     let columns = header.split(separator: ",", omittingEmptySubsequences: false)

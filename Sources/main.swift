@@ -82,33 +82,43 @@ private struct Measurement {
     var node: String?
     var issue: String?
 }
-private func testSource(_ source: ActiveSource, bandwidth: Bool,
-                        stage: @escaping (String) -> Void) -> Measurement {
+private func testSource(_ source: ActiveSource, run: ProbeRun,
+                        update: (ProbeStage, Double, String) -> Void) -> Measurement {
     guard let probe = RouteProbe(source) else { return Measurement(issue: "等待可验证的 VPN 路径") }
     var result = Measurement()
-    for mode in (bandwidth ? [0, 1, 2] : [0]) {
-        if bandwidth { stage(["验证路径", "正在测下载", "正在测上传"][mode]) }
-        var response = probe.test.measure(mode: Int32(mode), proxy: probe.proxy)
-        // A gated-out handshake never sent a request body. Retry ambiguous
-        // attribution for manual tests when other connections open concurrently.
-        if bandwidth, source.endpoint != nil {
-            for _ in 0..<4 where response.state == -2 {
-                Thread.sleep(forTimeInterval: 0.15)
-                response = probe.test.measure(mode: Int32(mode), proxy: probe.proxy)
-            }
+    for stage in run.bandwidth ? ProbeStage.allCases : [.latency] {
+        guard run.beginStage(stage) else { break }
+        let attempts = run.bandwidth && source.endpoint != nil ? 3 : 1
+        var response = ProbeResult(state: -1, value: 0)
+        for attempt in 0..<attempts {
+            let remaining = run.remaining()
+            guard remaining > 0 else { break }
+            response = probe.test.measure(mode: Int32(stage.rawValue), proxy: probe.proxy,
+                                          timeout: remaining, isCancelled: { run.stopReason() != nil })
+            // Ambiguous pre-request attribution can be retried within this stage's deadline.
+            if response.state != -2 || attempt + 1 == attempts { break }
+            Thread.sleep(forTimeInterval: min(0.15, run.remaining()))
         }
+        if run.stopReason() != nil { break }
         guard response.state == 0, let node = probe.test.identity else {
-            result.issue = response.state == -3 ? "节点已切换，请重测" : (response.state == -2 ? "路径未确认" : "测速服务未响应")
+            switch response.state {
+            case -4: result.issue = stage.timeoutText
+            case -3: return Measurement(issue: "节点已切换，请重测")
+            case -2: result.issue = "路径未确认，请重试"
+            default: result.issue = stage == .upload ? "上传失败，可重试" : (stage == .download ? "下载失败，可重试" : "延迟探测失败，可重试")
+            }
             break
         }
         if let old = result.node, old != node { return Measurement(issue: "节点已切换，请重测") }
         result.node = node
-        switch mode {
-        case 0: result.latency = response.value
-        case 1: result.down = response.value
-        default: result.up = response.value
+        switch stage {
+        case .latency: result.latency = response.value
+        case .download: result.down = response.value
+        case .upload: result.up = response.value
         }
+        update(stage, response.value, node)
     }
+    if case let .timedOut(stage)? = run.stopReason() { result.issue = stage.timeoutText }
     return result
 }
 
@@ -122,15 +132,17 @@ private final class App: NSObject, NSApplicationDelegate {
     private var source: ActiveSource?
     private var view = WidgetSnapshot(canTest: false)
     private var summary = ""
-    private var probeID: UUID?
+    private var schedule = ProbeSchedule()
+    private let probeWorker = DispatchQueue(label: "VPNGauge.measurement", qos: .utility)
+    private var watchdogReported: ProbeRun?
+    private var deadlineTimer: DispatchSourceTimer?
+    private var measurementActivity: NSObjectProtocol?
     private var lastLatency = Date.distantPast
     private var nextLatency = Date.distantPast
     private var capacityNode: String?
-    private var pendingTest = false
     private var measureOnLaunch = CommandLine.arguments.contains("--measure-once")
     private var capacityStamp = ""
     private var probeStatus = ""
-    private var bannerUntil = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ui = WidgetUI()
@@ -177,15 +189,15 @@ private final class App: NSObject, NSApplicationDelegate {
             source = sample.source
             view = WidgetSnapshot()
             clearCapacity()
-            probeID = nil
-            pendingTest = false
+            schedule.invalidate()
+            disarmWatchdog()
             probeStatus = ""
-            bannerUntil = .distantPast
             nextLatency = .distantPast
             lastLatency = .distantPast
         }
         summary = sample.summary
         let r = sample.reading
+        if Date().timeIntervalSince(lastLatency) >= 120 { view.latency = "—" }
         view.download = r?.down.map { byteText($0, rate: true) } ?? "—"
         view.upload = r?.up.map { byteText($0, rate: true) } ?? "—"
         view.total = r.map { byteText($0.bytes) } ?? "—"
@@ -197,9 +209,14 @@ private final class App: NSObject, NSApplicationDelegate {
             requestBandwidth()
         }
         if r == nil {
+            schedule.invalidate()
+            disarmWatchdog()
+            view.busy = false
             view.latency = "—"
+            view.retry = false
+            probeStatus = ""
             clearCapacity()
-        } else if !view.busy && probeID == nil && Date() >= nextLatency {
+        } else if !view.busy && schedule.worker == nil && Date() >= nextLatency {
             nextLatency = Date().addingTimeInterval(60)
             if view.canTest { startTest(bandwidth: false) }
         }
@@ -207,64 +224,123 @@ private final class App: NSObject, NSApplicationDelegate {
     }
     private func paint() {
         view.status = summary
-        view.timestamp = view.busy || Date() < bannerUntil ? probeStatus : capacityStamp
+        if view.busy, schedule.pendingUntil != nil { view.timestamp = "正在准备测速" }
+        else if view.busy, let worker = schedule.worker { view.timestamp = worker.progress() }
+        else { view.timestamp = probeStatus.isEmpty ? capacityStamp : probeStatus }
         ui.render(view)
     }
+
+    private func armWatchdog(userInitiated: Bool) {
+        if userInitiated && measurementActivity == nil {
+            measurementActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "测量 VPN 带宽")
+        }
+        guard deadlineTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(80))
+        timer.setEventHandler { [weak self] in self?.checkWatchdog() }
+        deadlineTimer = timer
+        timer.resume()
+    }
+
+    private func disarmWatchdog() {
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        if let activity = measurementActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            measurementActivity = nil
+        }
+    }
+
+    private func checkWatchdog(at now: TimeInterval = probeNow()) {
+        if schedule.expirePending(at: now) {
+            view.busy = false
+            view.retry = true
+            probeStatus = "上次测速清理中，可重试"
+        }
+        if let worker = schedule.worker, watchdogReported !== worker,
+           case let .timedOut(stage)? = worker.stopReason(at: now) {
+            watchdogReported = worker
+            if worker.bandwidth && schedule.pendingUntil == nil {
+                view.busy = false
+                view.retry = true
+                probeStatus = stage.timeoutText
+            }
+        }
+        if schedule.pendingUntil == nil && schedule.worker?.stopReason(at: now) != nil { disarmWatchdog() }
+        paint()
+    }
+
     private func requestBandwidth() {
-        guard !view.busy else { return }
-        if probeID != nil {
-            pendingTest = true
+        guard view.canTest, !view.busy else { return }
+        if schedule.worker != nil {
+            guard schedule.queueManual() else { return }
+            armWatchdog(userInitiated: true)
             view.busy = true
-            probeStatus = "等待延迟探测"
+            view.retry = false
             paint()
         } else { startTest(bandwidth: true) }
     }
+
+    private func apply(_ stage: ProbeStage, value: Double, node: String) {
+        if let old = capacityNode, old != node { clearCapacity() }
+        switch stage {
+        case .latency:
+            lastLatency = Date()
+            view.latency = String(format: "%.0f ms", value)
+            let stamp = DateFormatter()
+            stamp.dateFormat = "HH:mm"
+            view.latencyDetail = "经代理到 Cloudflare 的 HTTPS 往返（不含握手），" + stamp.string(from: lastLatency) + " 测得"
+        case .download:
+            capacityNode = node
+            view.downCapacity = String(format: "%.1f Mbps", value)
+            let time = DateFormatter()
+            time.dateFormat = "HH:mm"
+            capacityStamp = time.string(from: Date()) + " 测得"
+        case .upload:
+            view.upCapacity = String(format: "%.1f Mbps", value)
+        }
+    }
+
     private func startTest(bandwidth: Bool) {
-        guard let s = source else { return }
-        let id = UUID()
-        probeID = id
-        if bandwidth { view.busy = true; probeStatus = "验证路径"; paint() }
-        DispatchQueue.global(qos: .utility).async {
-            let measurement = testSource(s, bandwidth: bandwidth) { text in
+        guard let source, view.canTest, let run = schedule.begin(bandwidth: bandwidth) else { return }
+        watchdogReported = nil
+        armWatchdog(userInitiated: bandwidth)
+        if bandwidth {
+            clearCapacity()
+            view.busy = true
+            view.retry = false
+            probeStatus = ""
+            paint()
+        }
+        probeWorker.async {
+            let result = testSource(source, run: run) { stage, value, node in
                 DispatchQueue.main.async {
-                    guard self.probeID == id else { return }
-                    self.probeStatus = text
+                    guard self.source == source, self.schedule.accepts(run) else { return }
+                    self.apply(stage, value: value, node: node)
                     self.paint()
                 }
             }
             DispatchQueue.main.async {
-                guard self.probeID == id else { return }
-                self.probeID = nil
+                guard self.schedule.worker === run else { return }
+                let now = probeNow()
+                self.checkWatchdog(at: now)
+                let present = self.source == source && self.schedule.accepts(run, at: now)
+                let next = self.schedule.release(run, at: now)
+                self.disarmWatchdog()
+                self.watchdogReported = nil
+                if self.source == source { self.nextLatency = Date().addingTimeInterval(60) }
                 self.view.busy = false
-                self.nextLatency = Date().addingTimeInterval(60)
-                if let latency = measurement.latency {
-                    self.lastLatency = Date()
-                    self.view.latency = String(format: "%.0f ms", latency)
-                    let stamp = DateFormatter()
-                    stamp.dateFormat = "HH:mm:ss"
-                    self.view.latencyDetail = "经代理到 Cloudflare 的 HTTPS 往返（不含握手），" + stamp.string(from: self.lastLatency) + " 测得"
-                } else if Date().timeIntervalSince(self.lastLatency) >= 120 { self.view.latency = "—" }
-                if let old = self.capacityNode, let new = measurement.node, old != new { self.clearCapacity() }
-                if bandwidth {
-                    self.clearCapacity()
-                    self.capacityNode = measurement.node
-                    if let down = measurement.down { self.view.downCapacity = String(format: "%.1f Mbps", down) }
-                    if let up = measurement.up { self.view.upCapacity = String(format: "%.1f Mbps", up) }
-                    if let issue = measurement.issue {
-                        self.probeStatus = issue
-                        self.bannerUntil = Date().addingTimeInterval(20)
-                    }
-                    if measurement.down != nil || measurement.up != nil {
-                        let time = DateFormatter()
-                        time.dateFormat = "HH:mm"
-                        self.capacityStamp = time.string(from: Date()) + " 测得"
+                if present {
+                    if result.latency == nil && Date().timeIntervalSince(self.lastLatency) >= 120 { self.view.latency = "—" }
+                    if result.issue == "节点已切换，请重测" { self.clearCapacity() }
+                    if bandwidth {
+                        self.probeStatus = result.issue ?? ""
+                        self.view.retry = result.issue != nil
                     }
                 }
                 self.paint()
-                if self.pendingTest {
-                    self.pendingTest = false
-                    self.startTest(bandwidth: true)
-                }
+                if next && self.view.canTest { self.startTest(bandwidth: true) }
             }
         }
     }
@@ -281,7 +357,7 @@ private func diagnostic() {
     }
     print("client=\(live.source.label) telemetry=\(live.reading == nil ? "unavailable" : "connected")")
     if CommandLine.arguments.contains("--test-bandwidth") {
-        let result = testSource(live.source, bandwidth: true, stage: { _ in })
+        let result = testSource(live.source, run: ProbeRun(bandwidth: true, at: probeNow())) { _, _, _ in }
         print("https_ms=\(result.latency.map { String(format: "%.0f", $0) } ?? "—") down_Mbps=\(result.down.map { String(format: "%.1f", $0) } ?? "—") up_Mbps=\(result.up.map { String(format: "%.1f", $0) } ?? "—")")
         if let issue = result.issue { print(issue); exit(2) }
     }
