@@ -1,7 +1,7 @@
 import AppKit
 import CoreGraphics
 
-struct WidgetSnapshot {
+struct WidgetSnapshot: Equatable {
     var status = "正在连接…"
     var upload = "—"
     var download = "—"
@@ -12,10 +12,11 @@ struct WidgetSnapshot {
     var busy = false
     var retry = false
     var canTest = true
+    var samplingSeconds = 1
     var timestamp = ""
     var latencyDetail = "经代理到 Cloudflare 的 HTTPS 请求往返；不含握手"
-    var downSamples: [Double?] = []
-    var upSamples: [Double?] = []
+    var downSamples: [TrendPoint] = []
+    var upSamples: [TrendPoint] = []
 }
 
 private enum Palette {
@@ -66,14 +67,19 @@ private final class WidgetFace: NSView {
 
 private final class Sparkline: NSView {
     let ink: NSColor
-    var samples: [Double?] = [] {
-        didSet { if oldValue != samples { needsDisplay = true } }
+    var samples: [TrendPoint] = [] {
+        didSet {
+            if oldValue != samples &&
+                (samples.contains { $0.value != nil } || oldValue.contains { $0.value != nil }) {
+                needsDisplay = true
+            }
+        }
     }
 
     init(frame: NSRect, ink: NSColor, name: String) {
         self.ink = ink
         super.init(frame: frame)
-        toolTip = name + " · 最近 60 秒，每秒一个样本，按该方向的峰值缩放"
+        toolTip = name + " · 最近 60 秒，每个点为该次采样间隔的平均速率，按该方向峰值缩放"
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(name + "，最近 60 秒")
@@ -91,8 +97,7 @@ private final class Sparkline: NSView {
         baseline.lineWidth = 0.65
         baseline.stroke()
 
-        let recent = samples.suffix(60)
-        let values = recent.compactMap { $0 }.filter { $0.isFinite && $0 >= 0 }
+        let values = samples.compactMap(\.value).filter { $0.isFinite && $0 >= 0 }
         guard let peak = values.max() else { return }
         let scale = max(peak, 1)
         var segment: [NSPoint] = []
@@ -118,9 +123,9 @@ private final class Sparkline: NSView {
             }
             segment.removeAll(keepingCapacity: true)
         }
-        for (index, sample) in recent.enumerated() {
-            guard let value = sample, value.isFinite, value >= 0 else { drawSegment(); continue }
-            let x = area.minX + CGFloat(index + 60 - recent.count) / 59 * area.width
+        for sample in samples {
+            guard let value = sample.value, value.isFinite, value >= 0 else { drawSegment(); continue }
+            let x = area.minX + CGFloat(1 - sample.age / 60) * area.width
             segment.append(NSPoint(x: x, y: area.minY + area.height * CGFloat(value / scale)))
         }
         drawSegment()
@@ -187,6 +192,7 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
     private let upGraph = Sparkline(frame: NSRect(x: 214, y: 111, width: 175, height: 27),
                                     ink: Palette.upload, name: "上传趋势")
     private let testButton = SpeedButton()
+    private var previousSnapshot: WidgetSnapshot?
     private var revealTimer: Timer?
     private var initializedPosition = false
 
@@ -391,10 +397,15 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
     }
 
     func render(_ snapshot: WidgetSnapshot) {
-        downGraph.samples = snapshot.downSamples
-        upGraph.samples = snapshot.upSamples
-        timestamp.stringValue = snapshot.timestamp
-        timestamp.toolTip = snapshot.timestamp
+        let old = previousSnapshot
+        guard old != snapshot else { return }
+        previousSnapshot = snapshot
+        if old?.downSamples != snapshot.downSamples { downGraph.samples = snapshot.downSamples }
+        if old?.upSamples != snapshot.upSamples { upGraph.samples = snapshot.upSamples }
+        if old?.timestamp != snapshot.timestamp {
+            timestamp.stringValue = snapshot.timestamp
+            timestamp.toolTip = snapshot.timestamp
+        }
         let enabled = snapshot.canTest && !snapshot.busy
         let title = snapshot.busy ? "测速中…" : (snapshot.retry ? "重新测速" : "测 VPN 带宽")
         if testButton.isEnabled != enabled || testButton.title != title {
@@ -402,17 +413,28 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
             testButton.title = title
             testButton.needsDisplay = true
         }
-        testButton.toolTip = snapshot.canTest ? "通过 VPN 下载和上传测试数据，估算当前可用带宽" : "等待可验证的 VPN 连接"
-        status.stringValue = snapshot.status
-        status.toolTip = snapshot.status
-        setMetric(down, value: snapshot.download)
-        setMetric(up, value: snapshot.upload)
-        setMetric(delay, value: snapshot.latency)
-        delay.toolTip = snapshot.latencyDetail
-        delay.setAccessibilityHelp(snapshot.latencyDetail)
-        setMetric(downCapacity, value: snapshot.downCapacity)
-        setMetric(upCapacity, value: snapshot.upCapacity)
-        total.stringValue = "累计流量  " + snapshot.total
-        total.toolTip = total.stringValue
+        if old?.canTest != snapshot.canTest {
+            testButton.toolTip = snapshot.canTest ? "通过 VPN 下载和上传测试数据，估算当前可用带宽" : "等待可验证的 VPN 连接"
+        }
+        if old?.status != snapshot.status { status.stringValue = snapshot.status }
+        if old?.status != snapshot.status || old?.samplingSeconds != snapshot.samplingSeconds {
+            let hint = "当前每 " + String(snapshot.samplingSeconds) + " 秒采样"
+            status.toolTip = snapshot.status + " · " + hint
+            status.setAccessibilityHelp(hint)
+            statusItem.button?.toolTip = "VPN 网络监测 · " + hint
+        }
+        if old?.download != snapshot.download { setMetric(down, value: snapshot.download) }
+        if old?.upload != snapshot.upload { setMetric(up, value: snapshot.upload) }
+        if old?.latency != snapshot.latency { setMetric(delay, value: snapshot.latency) }
+        if old?.latencyDetail != snapshot.latencyDetail || old?.latency != snapshot.latency {
+            delay.toolTip = snapshot.latencyDetail
+            delay.setAccessibilityHelp(snapshot.latencyDetail)
+        }
+        if old?.downCapacity != snapshot.downCapacity { setMetric(downCapacity, value: snapshot.downCapacity) }
+        if old?.upCapacity != snapshot.upCapacity { setMetric(upCapacity, value: snapshot.upCapacity) }
+        if old?.total != snapshot.total {
+            total.stringValue = "累计流量  " + snapshot.total
+            total.toolTip = total.stringValue
+        }
     }
 }

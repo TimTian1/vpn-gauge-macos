@@ -1,7 +1,10 @@
 import Foundation
 
 // Isolate the verified peer of the current local proxy core without changing its settings.
-private func sameSession(_ id: String) -> Bool { awSession()?.id == id }
+private func observation(in session: String, localPort: Int? = nil) -> AWObservation? {
+    guard let snapshot = awSnapshot(), snapshot.id == session else { return nil }
+    return snapshot.observation(localPort: localPort)
+}
 
 struct AWEndpoint: Equatable {
     var peer: String
@@ -45,23 +48,24 @@ func observedPeer(before: AWObservation, during: AWObservation,
 }
 
 private func inspectHandshake(before: AWObservation, port: Int, session: String, proxyPort: Int) -> AWEndpoint? {
-    guard let live = awObservation(localPort: port, proxyPort: proxyPort) else { return nil }
+    guard let live = observation(in: session, localPort: port) else { return nil }
     return observedPeer(before: before, during: live, session: session, proxyPort: proxyPort)
 }
 
-func calibrateAW(session: String, port: Int) -> AWEndpoint? {
+func calibrateAW(session: String, port: Int, isCancelled: @escaping () -> Bool) -> AWEndpoint? {
     var previous: AWEndpoint?
     var matches = 0
     for _ in 0..<7 {
-        guard sameSession(session), let before = awObservation() else { return nil }
+        guard !isCancelled(), let before = observation(in: session) else { return nil }
         var found: AWEndpoint?
         let handshake = TestPath { sourcePort in
             found = inspectHandshake(before: before, port: sourcePort, session: session, proxyPort: port)
             // Calibration ends before an HTTP request or speed-test body is sent.
             return nil
         }
-        _ = handshake.measure(mode: 0, proxy: "http://127.0.0.1:\(port)")
-        guard let endpoint = found, sameSession(session) else { continue }
+        _ = handshake.measure(mode: 0, proxy: "http://127.0.0.1:\(port)", isCancelled: isCancelled)
+        guard !isCancelled() else { return nil }
+        guard let endpoint = found, awSnapshot()?.id == session else { continue }
         matches = previous == endpoint ? matches + 1 : 1
         previous = endpoint
         if matches >= 3 { return endpoint }
@@ -74,26 +78,28 @@ final class AWProof {
     private var before: AWObservation?
     init(_ endpoint: AWEndpoint) { self.endpoint = endpoint }
     func prepare() {
-        before = sameSession(endpoint.session) ? awObservation() : nil
+        before = observation(in: endpoint.session)
     }
     func check(_ port: Int) -> String? {
         guard let before, inspectHandshake(before: before, port: port, session: endpoint.session,
                                             proxyPort: endpoint.proxyPort) == endpoint else { return nil }
         return endpoint.session
     }
-    func finish() -> Bool { sameSession(endpoint.session) }
+    func finish() -> Bool { awSnapshot()?.id == endpoint.session }
 }
 
 final class AWMonitor {
     private var sessionID: String?
     private var endpoint: AWEndpoint?
+    private var meteredEndpoint: AWEndpoint?
+    private var connected = false
     private var retryDelay: TimeInterval = 30
     private var nextAttempt = Date.distantPast
     private var nextVerification = Date.distantPast
     private var meter = FlowMeter()
     private let verification = DispatchQueue(label: "VPNGauge.relayVerification", qos: .utility)
     private let resultLock = NSLock()
-    private var running = false
+    private var verificationID: UUID?
     private var result: (String, AWEndpoint?)?
 
     func refresh() {
@@ -102,49 +108,76 @@ final class AWMonitor {
         retryDelay = 30
     }
 
+    // Called on the sampling queue. Old verification work notices that its
+    // identifier has expired and cannot publish a pre-sleep route.
+    func resetSamplingBaseline() {
+        resultLock.lock()
+        verificationID = nil
+        result = nil
+        resultLock.unlock()
+        endpoint = nil
+        meter.resetBaseline()
+        refresh()
+    }
+
     func sample() -> (label: String, endpoint: AWEndpoint?, reading: TrafficReading?) {
-        guard let session = awSession() else {
-            sessionID = nil
-            endpoint = nil
-            meter = FlowMeter()
+        guard let snapshot = awSnapshot() else {
+            if connected { resetSamplingBaseline() }
+            connected = false
             return ("等待 VPN 连接", nil, nil)
         }
-        if session.id != sessionID {
-            endpoint = nil
-            sessionID = session.id
-            refresh()
+        let id = snapshot.id, proxyPort = snapshot.proxyPort
+        connected = true
+        if id != sessionID {
+            resetSamplingBaseline()
+            sessionID = id
+            meteredEndpoint = nil
             meter = FlowMeter()
         }
         resultLock.lock()
         let received = result
         result = nil
-        let busy = running
+        let busy = verificationID != nil
         resultLock.unlock()
-        if let received, received.0 == session.id {
-            if received.1 != endpoint { meter = FlowMeter() }
+        if let received, received.0 == id {
+            if let found = received.1, meteredEndpoint != found {
+                meteredEndpoint = found
+                meter = FlowMeter()
+            } else if received.1 != endpoint {
+                meter.resetBaseline()
+            }
             endpoint = received.1
             nextAttempt = Date().addingTimeInterval(retryDelay)
             retryDelay = endpoint == nil ? min(300, retryDelay * 2) : 30
             nextVerification = Date().addingTimeInterval(180)
         }
         if !busy && ((endpoint == nil && Date() >= nextAttempt) || (endpoint != nil && Date() >= nextVerification)) {
+            let token = UUID()
             resultLock.lock()
-            running = true
+            verificationID = token
             resultLock.unlock()
             verification.async { [self] in
-                let found = calibrateAW(session: session.id, port: session.proxyPort)
+                let found = calibrateAW(session: id, port: proxyPort) {
+                    self.resultLock.lock()
+                    defer { self.resultLock.unlock() }
+                    return self.verificationID != token
+                }
                 resultLock.lock()
-                result = (session.id, found)
-                running = false
+                if verificationID == token {
+                    result = (id, found)
+                    verificationID = nil
+                }
                 resultLock.unlock()
             }
         }
-        guard let endpoint, let flows = awExternalFlows() else {
+        guard let endpoint, let flows = snapshot.observation()?.flows else {
+            meter.resetBaseline()
             let text = busy || Date() >= nextAttempt ? "正在识别 TCP 节点" : "等待可验证的 TCP 节点"
             return ("阿伟云 · " + text, nil, nil)
         }
-        let connections = flows.filter(endpoint.matches).map {
-            Connection(id: $0.key, upload: Int64($0.sent), download: Int64($0.received), chains: nil, metadata: nil)
+        let connections = flows.compactMap { flow -> Connection? in
+            guard endpoint.matches(flow) else { return nil }
+            return Connection(id: flow.key, upload: Int64(flow.sent), download: Int64(flow.received), chains: nil, metadata: nil)
         }
         return ("阿伟云 · TCP 节点", endpoint, meter.update(connections))
     }

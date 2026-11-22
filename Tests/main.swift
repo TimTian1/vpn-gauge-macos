@@ -27,9 +27,30 @@ let next = meter.update([connection, short], at: 12)
 expect(next.up == 60 && next.down == 45 && next.bytes == 210, "existing deltas and newly opened flow")
 let closed = meter.update([connection], at: 13)
 expect(closed.up == 0 && closed.down == 0 && closed.bytes == 210, "removed connection preserves total")
+connection.upload += 500
+connection.download += 100
+let idle = meter.update([connection], at: 18)
+expect(idle.up == 100 && idle.down == 20 && idle.bytes == 810,
+       "a five-second idle poll retains existing connection bytes")
+short.id = "new-burst"
+short.upload = 25
+short.download = 75
+let burst = meter.update([connection, short], at: 24.25)
+expect(burst.up == 4 && burst.down == 12 && burst.bytes == 910,
+       "a new flow at a delayed poll uses the actual 6.25-second interval")
+meter.resetBaseline()
 connection.upload += 1000
-let gap = meter.update([connection], at: 23)
-expect(gap.up == nil && gap.bytes == 210, "sleep gap establishes a fresh baseline")
+let wake = meter.update([connection], at: 25)
+expect(wake.up == nil && wake.down == nil && wake.bytes == burst.bytes,
+       "explicit wake establishes a new baseline even after a short clock interval")
+connection.download += 24
+let awake = meter.update([connection], at: 27)
+expect(awake.down == 12 && awake.up == 0 && awake.bytes == 934,
+       "rates resume after wake without losing the previous observed total")
+var replacement = FlowMeter()
+let switched = replacement.update([connection], at: 28)
+expect(switched.bytes == 0 && switched.up == nil && switched.down == nil,
+       "a fresh source cannot inherit rates or total from the previous source")
 
 func save(_ value: [String: Any], _ path: String) throws {
     let data = try JSONSerialization.data(withJSONObject: value)
@@ -64,5 +85,7 @@ try checkStalledUpload(in: folder, port: port)
 try checkAdaptiveRoute(in: folder, port: port)
 checkProbeRecovery()
 checkSamplerDeadline()
+checkAdaptiveSampling()
+checkMinuteHistory()
 checkRelayCalibration()
-print("PASS: relay calibration, traffic accounting, client discovery, route gate, stalled upload, cancellation, retry, sampler deadline")
+print("PASS: relay calibration, traffic accounting, adaptive sampling, minute history, client discovery, route gate, stalled upload, cancellation, retry, sampler deadline")

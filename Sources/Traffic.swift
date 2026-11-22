@@ -20,7 +20,7 @@ struct AWObservation {
     let udpCounters: [String: [Double]]
 }
 
-private struct SocketRow {
+fileprivate struct SocketRow {
     var key: String
     var local: (host: String, port: Int)?
     var remote: (host: String, port: Int)?
@@ -143,54 +143,53 @@ private func loopback(_ host: String) -> Bool {
     return inet_pton(AF_INET, candidate, &address) == 1 && UInt32(bigEndian: address.s_addr) >> 24 == 127
 }
 
-// If ports are supplied, return a snapshot only when that same snapshot includes
-// the accepted proxy connection from this exact loopback source port.
-func awObservation(localPort: Int? = nil, proxyPort: Int? = nil) -> AWObservation? {
-    guard let pid = awCorePID(), let rows = awRows(pid) else { return nil }
-    var localReceived: Double?
-    var localSent: Double?
-    if localPort != nil || proxyPort != nil {
-        guard let localPort, let proxyPort else { return nil }
-        let accepted = rows.filter {
-            $0.key.hasPrefix("tcp") && $0.state == "Established" && $0.interface == "lo0"
-                && $0.local?.port == proxyPort && $0.local.map { loopback($0.host) } == true
-                && $0.remote?.port == localPort && $0.remote.map { loopback($0.host) } == true
+struct AWSnapshot {
+    let id: String
+    let proxyPort: Int
+    fileprivate let rows: [SocketRow]
+
+    // An active route proof additionally requires the accepted loopback
+    // connection and the external counters from this very same kernel read.
+    func observation(localPort: Int? = nil) -> AWObservation? {
+        var localReceived: Double?
+        var localSent: Double?
+        if let localPort {
+            let accepted = rows.filter {
+                $0.key.hasPrefix("tcp") && $0.state == "Established" && $0.interface == "lo0"
+                    && $0.local?.port == proxyPort && $0.local.map { loopback($0.host) } == true
+                    && $0.remote?.port == localPort && $0.remote.map { loopback($0.host) } == true
+            }
+            guard accepted.count == 1, let socket = accepted.first,
+                  let received = socket.received, let sent = socket.sent else { return nil }
+            localReceived = received
+            localSent = sent
         }
-        guard accepted.count == 1, let socket = accepted.first,
-              let received = socket.received, let sent = socket.sent else { return nil }
-        localReceived = received
-        localSent = sent
-    }
-    var udp = [String: [Double]](), flows = [AWFlow]()
-    var tcpKeys = Set<String>()
-    for row in rows where row.interface != "lo0" {
-        if row.remote.map({ loopback($0.host) }) == true { continue }
-        guard row.state != "Listen" else { continue }
-        guard let received = row.received, let sent = row.sent,
-              received.isFinite, sent.isFinite, received >= 0, sent >= 0 else { return nil }
-        if row.key.hasPrefix("udp") {
-            let identifier = row.key + "|" + row.interface
-            guard udp[identifier] == nil else { return nil }
-            udp[identifier] = [received, sent]
-        } else {
-            guard let peer = row.remote, tcpKeys.insert(row.key).inserted else { return nil }
-            flows.append(AWFlow(key: row.key, peer: peer.host, peerPort: peer.port, received: received, sent: sent))
+        var udp = [String: [Double]](), flows = [AWFlow]()
+        var tcpKeys = Set<String>()
+        for row in rows where row.interface != "lo0" {
+            if row.remote.map({ loopback($0.host) }) == true { continue }
+            guard row.state != "Listen" else { continue }
+            guard let received = row.received, let sent = row.sent,
+                  received.isFinite, sent.isFinite, received >= 0, sent >= 0 else { return nil }
+            if row.key.hasPrefix("udp") {
+                let identifier = row.key + "|" + row.interface
+                guard udp[identifier] == nil else { return nil }
+                udp[identifier] = [received, sent]
+            } else {
+                guard let peer = row.remote, tcpKeys.insert(row.key).inserted else { return nil }
+                flows.append(AWFlow(key: row.key, peer: peer.host, peerPort: peer.port, received: received, sent: sent))
+            }
         }
+        return AWObservation(flows: flows, localReceived: localReceived, localSent: localSent, udpCounters: udp)
     }
-    return AWObservation(flows: flows, localReceived: localReceived, localSent: localSent, udpCounters: udp)
 }
 
-func awExternalFlows(localPort: Int? = nil, proxyPort: Int? = nil) -> [AWFlow]? {
-    awObservation(localPort: localPort, proxyPort: proxyPort)?.flows
-}
-
-func awSession() -> (id: String, proxyPort: Int)? {
-    guard let pid = awCorePID(), let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any],
+func awSnapshot() -> AWSnapshot? {
+    guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any],
           (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
           let host = settings["HTTPSProxy"] as? String, loopback(host),
           let port = settings["HTTPSPort"] as? Int, (1...65535).contains(port),
-          let rows = awRows(pid), rows.contains(where: { $0.state == "Listen" && $0.local?.port == port && $0.local.map { loopback($0.host) } == true })
-    else { return nil }
+          let pid = awCorePID() else { return nil }
     let prefs = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Preferences/com.awcloud.client.plist")
     guard let data = try? Data(contentsOf: prefs),
@@ -205,6 +204,9 @@ func awSession() -> (id: String, proxyPort: Int)? {
           ["rule","global"].contains(mode.lowercased()) else { return nil }
     let identity: [String: Any] = ["pid": pid, "port": port, "profile": current, "map": map, "mode": mode]
     guard let serialized = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else { return nil }
-    let fingerprint = SHA256.hash(data: serialized).map { String(format: "%02x", $0) }.joined()
-    return (fingerprint, port)
+    let fingerprint = Data(SHA256.hash(data: serialized)).base64EncodedString()
+    guard let rows = awRows(pid), rows.contains(where: {
+        $0.state == "Listen" && $0.local?.port == port && $0.local.map { loopback($0.host) } == true
+    }) else { return nil }
+    return AWSnapshot(id: fingerprint, proxyPort: port, rows: rows)
 }

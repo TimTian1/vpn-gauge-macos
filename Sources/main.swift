@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 
 private func byteText(_ n: Double, rate: Bool = false) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"]
@@ -25,13 +26,22 @@ private final class Monitor: @unchecked Sendable {
     private var previous: ActiveSource?
     private var controller: Controller?
     private var meter = FlowMeter()
-    private let tunnel = AWMonitor()
+    private var tunnel = AWMonitor()
 
     func refresh() { tunnel.refresh() }
 
+    func resetSamplingBaseline() {
+        meter.resetBaseline()
+        tunnel.resetSamplingBaseline()
+    }
+
     func sample() -> LiveSample {
         let mi = clashMiIsActive()
-        let config = mi ? activeClashMi() : nil
+        if mi && previous?.label == "阿伟云" {
+            tunnel.resetSamplingBaseline()
+            tunnel = AWMonitor()
+        }
+        let config = activeClashMi(connected: mi)
         if let config = config {
             let source = ActiveSource(config: config, endpoint: nil, label: config.label)
             if previous != source {
@@ -42,7 +52,7 @@ private final class Monitor: @unchecked Sendable {
             if let items = try? controller?.proxyConnections() {
                 return LiveSample(source: source, summary: config.label, reading: meter.update(items))
             }
-            meter = FlowMeter()
+            meter.resetBaseline()
             return LiveSample(source: source, summary: config.label + " · 统计接口未就绪")
         }
         controller = nil
@@ -129,6 +139,12 @@ private final class App: NSObject, NSApplicationDelegate {
     private let polling = DispatchQueue(label: "VPNGauge.statistics", qos: .utility)
     private var timer: Timer?
     private var pollingNow = false
+    private var sleeping = false
+    private var pollGeneration: UInt = 0
+    private let samplingLog = Logger(subsystem: "local.vpngauge.desktop", category: "Sampling")
+    private var lastScheduledInterval: TimeInterval = 1
+    private var cadence = SamplingCadence()
+    private var history = RateHistory()
     private var source: ActiveSource?
     private var view = WidgetSnapshot(canTest: false)
     private var summary = ""
@@ -152,17 +168,15 @@ private final class App: NSObject, NSApplicationDelegate {
             self.nextLatency = .distantPast
             let monitor = self.monitor
             self.polling.async { monitor.refresh() }
-            self.tick()
+            self.sampleImmediately()
         }
         ui.onQuit = { NSApplication.shared.terminate(nil) }
         ui.render(view)
         ui.show()
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         tick()
-        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         ui?.reveal()
@@ -174,19 +188,90 @@ private final class App: NSObject, NSApplicationDelegate {
         capacityNode = nil
         capacityStamp = ""
     }
+    private func recordInterval() {
+        guard lastScheduledInterval != cadence.interval else { return }
+        lastScheduledInterval = cadence.interval
+        samplingLog.debug("interval=\(Int(self.cadence.interval), privacy: .public)s")
+    }
+
+    private func sampleImmediately() {
+        cadence.reset()
+        recordInterval()
+        timer?.invalidate()
+        timer = nil
+        tick()
+    }
+
+    @objc private func willSleep() {
+        sleeping = true
+        pollGeneration &+= 1
+        timer?.invalidate()
+        timer = nil
+        schedule.invalidate()
+        disarmWatchdog()
+        view.busy = false
+        view.canTest = false
+    }
+
+    @objc private func didWake() {
+        // Also handle a wake callback delivered without a matching willSleep.
+        willSleep()
+        sleeping = false
+        source = nil
+        history = RateHistory()
+        lastLatency = .distantPast
+        nextLatency = .distantPast
+        clearCapacity()
+        probeStatus = ""
+        view = WidgetSnapshot(canTest: false)
+        summary = "重新识别 VPN"
+        paint()
+        let monitor = self.monitor
+        polling.async { monitor.resetSamplingBaseline() }
+        sampleImmediately()
+    }
+
+    @objc private func timerFired(_ fired: Timer) {
+        guard timer === fired else { return }
+        timer = nil
+        tick()
+    }
+
+    private func schedulePoll(started: TimeInterval) {
+        recordInterval()
+        let wait = max(0.05, started + cadence.interval - ProcessInfo.processInfo.systemUptime)
+        let next = Timer(timeInterval: wait, target: self, selector: #selector(timerFired(_:)),
+                         userInfo: nil, repeats: false)
+        next.tolerance = min(0.15, wait * 0.08)
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+    }
+
     private func tick() {
-        guard !pollingNow else { return }
+        guard !sleeping, !pollingNow else { return }
         pollingNow = true
+        let generation = pollGeneration
+        let started = ProcessInfo.processInfo.systemUptime
         let monitor = self.monitor
         polling.async {
             let result = monitor.sample()
-            DispatchQueue.main.async { self.receive(result) }
+            DispatchQueue.main.async {
+                guard !self.sleeping, self.pollGeneration == generation else {
+                    self.pollingNow = false
+                    self.tick()
+                    return
+                }
+                self.receive(result)
+                self.pollingNow = false
+                self.schedulePoll(started: started)
+            }
         }
     }
     private func receive(_ sample: LiveSample) {
-        pollingNow = false
         if source != sample.source {
             source = sample.source
+            cadence.reset()
+            history = RateHistory()
             view = WidgetSnapshot()
             clearCapacity()
             schedule.invalidate()
@@ -197,13 +282,15 @@ private final class App: NSObject, NSApplicationDelegate {
         }
         summary = sample.summary
         let r = sample.reading
-        if Date().timeIntervalSince(lastLatency) >= 120 { view.latency = "—" }
+        cadence.observe(down: r?.down, up: r?.up, elapsed: r?.elapsed, forceFast: view.busy)
+        if Date().timeIntervalSince(lastLatency) >= cadence.automaticLatencyInterval + 60 { view.latency = "—" }
         view.download = r?.down.map { byteText($0, rate: true) } ?? "—"
         view.upload = r?.up.map { byteText($0, rate: true) } ?? "—"
         view.total = r.map { byteText($0.bytes) } ?? "—"
         view.canTest = r != nil && (sample.source.endpoint != nil || (sample.source.config?.proxyPort ?? 0) > 0)
-        view.downSamples = Array((view.downSamples + [r?.down]).suffix(60))
-        view.upSamples = Array((view.upSamples + [r?.up]).suffix(60))
+        history.append(down: r?.down, up: r?.up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime)
+        view.downSamples = history.down
+        view.upSamples = history.up
         if view.canTest && measureOnLaunch {
             measureOnLaunch = false
             requestBandwidth()
@@ -216,7 +303,7 @@ private final class App: NSObject, NSApplicationDelegate {
             view.retry = false
             probeStatus = ""
             clearCapacity()
-        } else if !view.busy && schedule.worker == nil && Date() >= nextLatency {
+        } else if !view.busy && schedule.worker == nil && Date() >= nextLatency.addingTimeInterval(cadence.automaticLatencyInterval - 60) {
             nextLatency = Date().addingTimeInterval(60)
             if view.canTest { startTest(bandwidth: false) }
         }
@@ -224,6 +311,7 @@ private final class App: NSObject, NSApplicationDelegate {
     }
     private func paint() {
         view.status = summary
+        view.samplingSeconds = Int(cadence.interval)
         if view.busy, schedule.pendingUntil != nil { view.timestamp = "正在准备测速" }
         else if view.busy, let worker = schedule.worker { view.timestamp = worker.progress() }
         else { view.timestamp = probeStatus.isEmpty ? capacityStamp : probeStatus }
@@ -273,6 +361,7 @@ private final class App: NSObject, NSApplicationDelegate {
 
     private func requestBandwidth() {
         guard view.canTest, !view.busy else { return }
+        sampleImmediately()
         if schedule.worker != nil {
             guard schedule.queueManual() else { return }
             armWatchdog(userInitiated: true)
@@ -329,10 +418,10 @@ private final class App: NSObject, NSApplicationDelegate {
                 let next = self.schedule.release(run, at: now)
                 self.disarmWatchdog()
                 self.watchdogReported = nil
-                if self.source == source { self.nextLatency = Date().addingTimeInterval(60) }
+                if self.source == source && run.stopReason(at: now) != .cancelled { self.nextLatency = Date().addingTimeInterval(60) }
                 self.view.busy = false
                 if present {
-                    if result.latency == nil && Date().timeIntervalSince(self.lastLatency) >= 120 { self.view.latency = "—" }
+                    if result.latency == nil && Date().timeIntervalSince(self.lastLatency) >= self.cadence.automaticLatencyInterval + 60 { self.view.latency = "—" }
                     if result.issue == "节点已切换，请重测" { self.clearCapacity() }
                     if bandwidth {
                         self.probeStatus = result.issue ?? ""

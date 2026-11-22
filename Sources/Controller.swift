@@ -123,6 +123,8 @@ struct TrafficReading {
     var down: Double?
     var up: Double?
     var bytes: Double
+    var sampledAt: TimeInterval
+    var elapsed: TimeInterval?
 }
 
 struct FlowMeter {
@@ -130,9 +132,16 @@ struct FlowMeter {
     private var previous: TimeInterval?
     private var total = 0.0
 
+    // Retain the observed session total across system sleep. The first fresh
+    // reading starts a new baseline, so sleep never creates a false speed.
+    mutating func resetBaseline() {
+        old.removeAll(keepingCapacity: true)
+        previous = nil
+    }
+
     mutating func update(_ live: [Connection], at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TrafficReading {
         let dt = previous.map { time - $0 }
-        let continuous = dt.map { $0 > 0 && $0 < 5 } == true
+        let continuous = dt.map { $0.isFinite && $0 > 0 } == true
         var uploaded = 0.0, downloaded = 0.0
         var next: [String: (Int64, Int64)] = [:]
         for c in live where c.upload >= 0 && c.download >= 0 {
@@ -147,7 +156,8 @@ struct FlowMeter {
         old = next
         total += uploaded + downloaded
         return TrafficReading(down: continuous ? downloaded / dt! : nil,
-                              up: continuous ? uploaded / dt! : nil, bytes: total)
+                              up: continuous ? uploaded / dt! : nil, bytes: total,
+                              sampledAt: time, elapsed: continuous ? dt : nil)
     }
 }
 
