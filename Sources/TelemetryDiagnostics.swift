@@ -95,6 +95,8 @@ final class TelemetryDiagnostics {
     // Directions with the same onset share an entry until one of them recovers.
     private var gaps: [Gap] = []
     private var poll: Poll?
+    private var shortGaps: [(since: Instant, direction: Direction)] = []
+    private var nextShortGapReport: TimeInterval = 0
 
     init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/VPNGauge", isDirectory: true),
@@ -204,6 +206,7 @@ final class TelemetryDiagnostics {
 
     private func updateGaps(missing: Direction, client next: DiagnosticClient, reason: DiagnosticReason, at now: Instant) {
         let previous = client
+        if previous != next { clearShortGaps() }
         var newMissing = missing
         var pending: [Gap] = []
         for var gap in gaps {
@@ -212,6 +215,8 @@ final class TelemetryDiagnostics {
                 var completed = gap
                 completed.direction = restored
                 finish(completed, client: previous, at: now, end: previous == next ? nil : "clientChanged")
+            } else if !restored.isEmpty, previous == next, !gap.announced {
+                recordShortGap(gap, restored: restored, at: now)
             }
             gap.direction.formIntersection(missing)
             guard !gap.direction.isEmpty else { continue }
@@ -227,6 +232,31 @@ final class TelemetryDiagnostics {
         }
         client = next
         gaps = pending
+    }
+
+    private func clearShortGaps() {
+        shortGaps.removeAll(keepingCapacity: true)
+        nextShortGapReport = 0
+    }
+
+    // Record a cluster of short dropouts that would each fall below the long-gap threshold.
+    private func recordShortGap(_ gap: Gap, restored: Direction, at now: Instant) {
+        guard now.tick >= nextShortGapReport, client != .unrecognized, gap.firstClient == client,
+              now.tick > gap.since.tick, gap.firstReason != .baseline || gap.reason != .baseline else { return }
+        shortGaps.removeAll { now.tick - $0.since.tick > 60 }
+        if let index = shortGaps.firstIndex(where: { $0.since.tick == gap.since.tick }) {
+            shortGaps[index].direction.formUnion(restored)
+        } else {
+            shortGaps.append((gap.since, restored))
+        }
+        guard shortGaps.count >= 3, let start = shortGaps.map(\.since).min(by: { $0.tick < $1.tick }) else { return }
+        let directions = shortGaps.reduce(Direction()) { $0.union($1.direction) }
+        let reason = gap.reason == .baseline ? gap.firstReason : gap.reason
+        let fields = "client=\(client.rawValue) direction=\(directions.code) episodes=\(shortGaps.count) reason=\(reason.rawValue) "
+            + interval(since: start, until: now)
+        log("intermittent_samples", at: now, fields: fields, description: "\(client.label) · 一分钟内多次短暂缺少读数 · \(reason.label)")
+        shortGaps.removeAll(keepingCapacity: true)
+        nextShortGapReport = now.tick + 60
     }
 
     private static func hasRate(_ value: Double?) -> Bool {
@@ -270,6 +300,7 @@ final class TelemetryDiagnostics {
     }
 
     private func endAllGaps(at now: Instant, end: String) {
+        clearShortGaps()
         for gap in gaps where gap.announced { finish(gap, client: client, at: now, end: end) }
         gaps.removeAll()
     }

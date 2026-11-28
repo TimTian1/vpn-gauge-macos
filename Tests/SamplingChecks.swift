@@ -60,4 +60,38 @@ func checkMinuteHistory() {
     history.append(down: nil, up: nil, at: 162)
     expect(history.down.count == 1 && history.down[0].value == nil && history.up[0].value == nil,
            "starting a new graph drops values from the previous session")
+
+    var idle = RateHistory()
+    idle.append(down: nil, up: nil, at: 100)
+    idle.append(down: 0, up: 6, at: 105, elapsed: 5)
+    var lines = trendLines(for: idle.down)
+    expect(lines.count == 1 && lines[0].map(\.age) == [5, 2.5, 0] && lines[0].allSatisfy { $0.value == 0 },
+           "the first idle sample draws its measured five seconds without filling earlier history")
+    for tick in 1...12 {
+        idle.append(down: 0, up: 6, at: 105 + Double(tick) * 5, elapsed: 5)
+    }
+    idle.append(down: 7, up: 4, at: 166, elapsed: 1)
+    lines = trendLines(for: idle.down)
+    expect(lines.count == 1 && lines[0].first?.age == 60 && lines[0].last?.age == 0 &&
+           lines[0].first?.value == 0 && lines[0].last?.value == 7,
+           "a full minute of sparse valid intervals reaches both edges, including the partly clipped oldest interval")
+
+    var recovering = RateHistory()
+    recovering.append(down: 3, up: 2, at: 200, elapsed: 1)
+    recovering.append(down: nil, up: 8, at: 205, elapsed: 5)
+    recovering.append(down: 6, up: 0, at: 210, elapsed: 5)
+    let downRuns = trendLines(for: recovering.down)
+    expect(downRuns.count == 2 && downRuns[0].last?.age == 10 && downRuns[1].first?.age == 5 &&
+           downRuns[1].last?.age == 0 && trendLines(for: recovering.up).count == 1,
+           "a one-direction outage leaves exactly its unknown interval blank; upload continues through a valid zero")
+    recovering.append(down: 1, up: 1, at: 220, elapsed: 1)
+    expect(trendLines(for: recovering.up).count == 2 &&
+           trendLines(for: recovering.up).last?.first?.age == 1,
+           "a fresh reading after a delayed poll cannot backfill time outside its measured interval")
+
+    var pointOnly = RateHistory()
+    pointOnly.append(down: 2, up: nil, at: 250)
+    pointOnly.append(down: 3, up: nil, at: 260)
+    expect(trendLines(for: pointOnly.down).map(\.count) == [1, 1] && trendLines(for: pointOnly.up).isEmpty,
+           "observations with unknown duration stay isolated; no trace appears without data")
 }

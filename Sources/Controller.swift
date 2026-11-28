@@ -11,6 +11,10 @@ struct ControllerConfig: Codable, Equatable {
         return ["127.0.0.1", "::1", "localhost"].contains(host) && (1...65535).contains(port)
     }
     var address: String { host == "::1" ? "[::1]" : host }
+
+    func sameController(as other: ControllerConfig) -> Bool {
+        host == other.host && port == other.port && secret == other.secret
+    }
 }
 
 private final class LocalOnly: NSObject, URLSessionTaskDelegate {
@@ -142,34 +146,96 @@ struct TrafficReading {
     var elapsed: TimeInterval?
 }
 
+// The listener is rediscovered from the authenticated controller. A short
+// read failure can keep the last confirmed port; a confirmed zero disables it.
+struct ClashProxyPort {
+    private var port: Int?
+    private var expires: TimeInterval = -.infinity
+    private var nextCheck: TimeInterval = -.infinity
+
+    mutating func refresh() { nextCheck = -.infinity }
+
+    func known(at now: TimeInterval) -> Int? { now < expires ? port : nil }
+
+    mutating func resolve(at now: TimeInterval, read: () throws -> Int) -> Int? {
+        if now >= nextCheck {
+            if let value = try? read() {
+                port = value
+                let interval: TimeInterval = value > 0 ? 30 : 5
+                nextCheck = now + interval
+                expires = nextCheck + (value > 0 ? FlowMeter.maximumGap : 0)
+            } else {
+                nextCheck = now + 5
+            }
+        }
+        return known(at: now)
+    }
+}
+
 struct FlowMeter {
-    private var old: [String: (Int64, Int64)] = [:]
+    static let maximumGap: TimeInterval = 15
+    private struct Counters {
+        let upload: Int64
+        let download: Int64
+        let node: String?
+    }
+    private var old: [String: Counters] = [:]
     private var previous: TimeInterval?
     private var total = 0.0
+    private var missed = false
 
     // Retain the observed session total across system sleep. The first fresh
     // reading starts a new baseline, so sleep never creates a false speed.
     mutating func resetBaseline() {
         old.removeAll(keepingCapacity: true)
         previous = nil
+        missed = false
     }
 
-    mutating func update(_ live: [Connection], at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TrafficReading {
-        let dt = previous.map { time - $0 }
-        let continuous = dt.map { $0.isFinite && $0 > 0 } == true
-        var uploaded = 0.0, downloaded = 0.0
-        var next: [String: (Int64, Int64)] = [:]
-        for c in live where c.upload >= 0 && c.download >= 0 {
-            if continuous {
-                let baseline = old[c.id] ?? (0, 0)
-                uploaded += Double(max(0, c.upload - baseline.0))
-                downloaded += Double(max(0, c.download - baseline.1))
-            }
-            next[c.id] = (c.upload, c.download)
+    // A failed read is never a speed sample. Repeated failures cannot extend
+    // the deadline beyond the last actual observation.
+    @discardableResult
+    mutating func missing(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let previous, time >= previous, time - previous <= Self.maximumGap else {
+            resetBaseline()
+            return false
         }
+        missed = true
+        return true
+    }
+
+    mutating func update(_ live: [Connection], at time: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                         maximumInterval: TimeInterval = .infinity) -> TrafficReading {
+        let dt = previous.map { time - $0 }
+        let limit = missed ? min(maximumInterval, Self.maximumGap) : maximumInterval
+        var continuous = dt.map { $0.isFinite && $0 > 0 && $0 <= limit } == true
+        var uploaded = 0.0, downloaded = 0.0
+        var matched = false
+        var next: [String: Counters] = [:]
+        for c in live where c.upload >= 0 && c.download >= 0 {
+            let now = Counters(upload: c.upload, download: c.download, node: c.chains?.first)
+            next[c.id] = now
+            guard continuous else { continue }
+            if let last = old[c.id] {
+                if missed && (last.node != now.node || c.upload < last.upload || c.download < last.download) {
+                    continuous = false
+                    continue
+                }
+                matched = true
+                uploaded += Double(max(0, c.upload - last.upload))
+                downloaded += Double(max(0, c.download - last.download))
+            } else if !missed {
+                uploaded += Double(c.upload)
+                downloaded += Double(c.download)
+            }
+        }
+        // Across a gap, new IDs may contain earlier lifetime bytes. Only a
+        // surviving verified counter pair supports an interval measurement.
+        if missed && !matched { continuous = false }
         previous = time
         old = next
-        total += uploaded + downloaded
+        missed = false
+        if continuous { total += uploaded + downloaded }
         return TrafficReading(down: continuous ? downloaded / dt! : nil,
                               up: continuous ? uploaded / dt! : nil, bytes: total,
                               sampledAt: time, elapsed: continuous ? dt : nil)

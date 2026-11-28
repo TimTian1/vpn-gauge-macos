@@ -87,7 +87,7 @@ private final class Sparkline: NSView {
     init(frame: NSRect, ink: NSColor, name: String) {
         self.ink = ink
         super.init(frame: frame)
-        toolTip = name + " · 最近 60 秒，每个点为该次采样间隔的平均速率，按该方向峰值缩放"
+        toolTip = name + " · 最近 60 秒的区间平均速率，按该方向峰值缩放。底部彩线表示零速率，空白表示缺少数据。"
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(name + "，最近 60 秒")
@@ -97,7 +97,7 @@ private final class Sparkline: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let area = bounds.insetBy(dx: 1, dy: 2)
+        let area = bounds.insetBy(dx: 2, dy: 2.5)
         let baseline = NSBezierPath()
         baseline.move(to: NSPoint(x: area.minX, y: area.minY))
         baseline.line(to: NSPoint(x: area.maxX, y: area.minY))
@@ -108,9 +108,12 @@ private final class Sparkline: NSView {
         let values = samples.compactMap(\.value).filter { $0.isFinite && $0 >= 0 }
         guard let peak = values.max() else { return }
         let scale = max(peak, 1)
-        var segment: [NSPoint] = []
-        func drawSegment() {
-            guard let first = segment.first, let last = segment.last else { return }
+        for line in trendLines(for: samples) {
+            let segment = line.map { vertex in
+                NSPoint(x: area.minX + CGFloat(1 - vertex.age / 60) * area.width,
+                        y: area.minY + area.height * CGFloat(vertex.value / scale))
+            }
+            guard let first = segment.first, let last = segment.last else { continue }
             let outline = NSBezierPath()
             outline.move(to: first)
             for point in segment.dropFirst() { outline.line(to: point) }
@@ -121,22 +124,15 @@ private final class Sparkline: NSView {
             ink.withAlphaComponent(0.11).setFill()
             areaPath.fill()
             ink.setStroke()
-            outline.lineWidth = 1.45
+            outline.lineWidth = 1.6
             outline.lineJoinStyle = .round
             outline.lineCapStyle = .round
             outline.stroke()
-            if segment.count == 1 {
+            if segment.count == 1 || line.last?.age == 0 {
                 ink.setFill()
-                NSBezierPath(ovalIn: NSRect(x: first.x - 1, y: first.y - 1, width: 2, height: 2)).fill()
+                NSBezierPath(ovalIn: NSRect(x: last.x - 1.55, y: last.y - 1.55, width: 3.1, height: 3.1)).fill()
             }
-            segment.removeAll(keepingCapacity: true)
         }
-        for sample in samples {
-            guard let value = sample.value, value.isFinite, value >= 0 else { drawSegment(); continue }
-            let x = area.minX + CGFloat(1 - sample.age / 60) * area.width
-            segment.append(NSPoint(x: x, y: area.minY + area.height * CGFloat(value / scale)))
-        }
-        drawSegment()
     }
 }
 

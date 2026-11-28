@@ -20,7 +20,7 @@ struct AWObservation {
     let udpCounters: [String: [Double]]
 }
 
-fileprivate struct SocketRow {
+struct SocketRow {
     var key: String
     var local: (host: String, port: Int)?
     var remote: (host: String, port: Int)?
@@ -106,11 +106,13 @@ func boundedOutput(_ command: Process, timeout: TimeInterval) -> Data? {
     return nil
 }
 
+let awCounterTimeout: TimeInterval = 0.75
+
 private func awRows(_ pid: pid_t) -> [SocketRow]? {
     let command = Process()
     command.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
     command.arguments = ["-n", "-L", "1", "-p", String(pid), "-x", "-J", "interface,state,bytes_in,bytes_out"]
-    guard let bytes = boundedOutput(command, timeout: 0.75),
+    guard let bytes = boundedOutput(command, timeout: awCounterTimeout),
           let data = String(data: bytes, encoding: .utf8) else { return nil }
     let lines = data.split(whereSeparator: \.isNewline)
     guard let header = lines.first, lines.dropFirst().first?.hasPrefix("AWCloudCore.\(pid),") == true else { return nil }
@@ -145,7 +147,29 @@ private func loopback(_ host: String) -> Bool {
 struct AWSnapshot {
     let id: String
     let proxyPort: Int
-    fileprivate let rows: [SocketRow]
+    let rows: [SocketRow]
+
+    // Only passive readings may ignore other peers. A completed, unrelated
+    // socket sometimes appears with empty counters for one kernel snapshot.
+    func passiveCounters(for endpoint: AWEndpoint) -> AWObservation? {
+        guard id == endpoint.session, proxyPort == endpoint.proxyPort else { return nil }
+        let relevant = rows.filter { row in
+            guard row.key.hasPrefix("tcp"), row.interface != "lo0", row.state != "Listen" else { return false }
+            guard let remote = row.remote else { return true } // An unknown TCP peer cannot safely be excluded.
+            return remote.host == endpoint.peer && remote.port == endpoint.port
+        }
+        return AWSnapshot(id: id, proxyPort: proxyPort, rows: relevant).observation()
+    }
+
+    // This can justify discarding an incomplete *pre-handshake* baseline and
+    // reading once more. The filtered table itself can never authorize traffic.
+    var hasOnlyClosedHTTPSCounterGaps: Bool {
+        let other = rows.filter { row in
+            !(row.key.hasPrefix("tcp") && row.state == "Closed" && row.remote?.port == 443 &&
+              (row.received == nil || row.sent == nil))
+        }
+        return other.count < rows.count && AWSnapshot(id: id, proxyPort: proxyPort, rows: other).observation() != nil
+    }
 
     // An active route proof additionally requires the accepted loopback
     // connection and the external counters from this very same kernel read.

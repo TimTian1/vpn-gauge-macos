@@ -14,12 +14,6 @@ private func displayRate(_ value: Double?) -> Double? {
     return value
 }
 
-private struct ActiveSource: Equatable {
-    var config: ControllerConfig?
-    var endpoint: AWEndpoint?
-    var client: DiagnosticClient
-}
-
 private struct LiveSample {
     var source: ActiveSource
     var summary: String
@@ -35,40 +29,35 @@ private final class Monitor: @unchecked Sendable {
     private var controller: Controller?
     private var meter = FlowMeter()
     private var tunnel = AWMonitor()
-    private var runtimePort: Int?
-    private var nextPortCheck = Date.distantPast
-    private var lastClashReading: TimeInterval?
+    private var runtimePort = ClashProxyPort()
 
     func refresh() {
-        nextPortCheck = .distantPast
+        runtimePort.refresh()
         tunnel.refresh()
     }
 
     func resetSamplingBaseline() {
         meter.resetBaseline()
-        lastClashReading = nil
-        nextPortCheck = .distantPast
+        runtimePort = ClashProxyPort()
         tunnel.resetSamplingBaseline()
     }
 
     private func sampleClashMi(_ config: ControllerConfig, discoverPort: Bool) -> LiveSample {
-        if controller?.config != config {
+        if controller?.config.sameController(as: config) != true {
             controller = Controller(config)
             meter = FlowMeter()
-            lastClashReading = nil
-            runtimePort = nil
-            nextPortCheck = .distantPast
+            runtimePort = ClashProxyPort()
         }
         var effective = config
+        let requiresPort = discoverPort || !(1...65535).contains(config.proxyPort)
         guard let controller, let flows = try? controller.proxyConnections() else {
-            meter.resetBaseline()
-            nextPortCheck = .distantPast
-            if let lastClashReading, ProcessInfo.processInfo.systemUptime - lastClashReading < 5,
-               let previous, (previous.config?.proxyPort ?? 0) > 0 {
-                return LiveSample(source: previous, summary: "Clash Mi · 暂缺采样",
+            let now = ProcessInfo.processInfo.systemUptime
+            if meter.missing(at: now) {
+                if requiresPort { effective.proxyPort = runtimePort.known(at: now) ?? 0 }
+                let source = ActiveSource(config: effective, endpoint: nil, client: .clashMi)
+                return LiveSample(source: source, summary: "Clash Mi · 暂缺采样",
                                   diagnostic: .controllerUnavailable, transient: true)
             }
-            runtimePort = nil
             effective.proxyPort = 0
             let source = ActiveSource(config: effective, endpoint: nil, client: .clashMi)
             return LiveSample(source: source, summary: "Clash Mi · 无法访问统计接口",
@@ -77,20 +66,16 @@ private final class Monitor: @unchecked Sendable {
 
         // Read traffic before querying optional speed-test settings. Either API
         // can be unavailable independently; only the transfer needs a proxy port.
-        let reading = meter.update(flows)
-        lastClashReading = reading.sampledAt
-        if discoverPort || !(1...65535).contains(config.proxyPort) {
-            if Date() >= nextPortCheck {
-                runtimePort = try? controller.runtimeProxyPort()
-                nextPortCheck = Date().addingTimeInterval((runtimePort ?? 0) > 0 ? 30 : 5)
-            }
-            effective.proxyPort = runtimePort ?? 0
+        let reading = meter.update(flows, maximumInterval: FlowMeter.maximumGap)
+        let now = reading.sampledAt
+        if requiresPort {
+            effective.proxyPort = runtimePort.resolve(at: now, read: controller.runtimeProxyPort) ?? 0
         }
 
         let source = ActiveSource(config: effective, endpoint: nil, client: .clashMi)
         let diagnostic: DiagnosticReason = reading.elapsed == nil ? .baseline : .ready
         if effective.proxyPort == 0 {
-            if runtimePort == 0 {
+            if runtimePort.known(at: now) == 0 {
                 return LiveSample(source: source, summary: "Clash Mi · 请开启 HTTP 或混合端口",
                                   diagnostic: diagnostic, reading: reading)
             }
@@ -200,6 +185,7 @@ private final class App: NSObject, NSApplicationDelegate {
     private var lastScheduledInterval: TimeInterval = 1
     private var cadence = SamplingCadence()
     private var history = RateHistory()
+    private var historyOrigin: TrafficOrigin?
     private var source: ActiveSource?
     private var view = WidgetSnapshot(canTest: false)
     private var summary = ""
@@ -346,6 +332,7 @@ private final class App: NSObject, NSApplicationDelegate {
         sleeping = false
         diagnostics.wake()
         source = nil
+        historyOrigin = nil
         history = RateHistory()
         lastLatency = .distantPast
         nextLatency = .distantPast
@@ -398,15 +385,21 @@ private final class App: NSObject, NSApplicationDelegate {
     }
     private func receive(_ sample: LiveSample) {
         if source != sample.source {
+            let newHistory = sample.source.startsNewHistory(after: historyOrigin)
+            if newHistory {
+                history = RateHistory()
+                historyOrigin = nil
+            }
+            if let origin = sample.source.trafficOrigin { historyOrigin = origin }
+            let updateLatencyNow = source == nil || newHistory
             source = sample.source
             cadence.reset()
-            history = RateHistory()
             view = WidgetSnapshot()
             clearCapacity()
             invalidateProbes()
             disarmWatchdog()
             probeStatus = ""
-            nextLatency = .distantPast
+            if updateLatencyNow { nextLatency = .distantPast }
             lastLatency = .distantPast
         }
         summary = sample.summary
@@ -424,7 +417,7 @@ private final class App: NSObject, NSApplicationDelegate {
         // route. The measurement worker verifies its own connection before use.
         view.canTest = (r != nil || sample.transient) &&
             (sample.source.endpoint != nil || (sample.source.config?.proxyPort ?? 0) > 0)
-        history.append(down: down, up: up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime)
+        history.append(down: down, up: up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime, elapsed: r?.elapsed)
         view.downSamples = history.down
         view.upSamples = history.up
         if view.canTest && !choosingConfig && measureOnLaunch {

@@ -108,6 +108,7 @@ func checkTelemetryDiagnostics(in folder: URL) throws {
     f.log.stop()
     try checkChangingDiagnosticClient(in: folder)
     try checkStaggeredMissingRates(in: folder)
+    try checkIntermittentSamples(in: folder)
     try checkDiagnosticLifecycle(in: folder)
     try checkDiagnosticRotation(in: folder)
     checkAutomaticDiagnosticDeadline(in: folder)
@@ -276,4 +277,34 @@ private func checkDiagnosticRotation(in folder: URL) throws {
     }
     let attributes = try fm.attributesOfItem(atPath: directory.path)
     expect(attributes[.posixPermissions] as? Int == 0o700, "the diagnostics folder is private to its owner")
+}
+
+private func checkIntermittentSamples(in folder: URL) throws {
+    let f = DiagnosticFixture(in: folder, name: "intermittent-samples")
+    defer { f.log.stop() }
+    func dropout(at tick: Double, reason: DiagnosticReason = .sampleMissing) throws {
+        try f.at(tick)
+        f.sample(.aw, reason, nil, nil)
+        try f.at(tick + 1)
+        f.sample(.aw, .ready, 0, 0)
+    }
+    for tick in [0.0, 4, 10] { try dropout(at: tick, reason: .baseline) }
+    try dropout(at: 70)
+    try dropout(at: 81)
+    expect(try f.events("intermittent_samples").isEmpty, "startup baselines and isolated drops remain quiet")
+    try dropout(at: 94)
+    let events = try f.events("intermittent_samples")
+    expect(events.count == 1 && events.first?["client"] == "aw" && events.first?["direction"] == "both"
+           && events.first?["episodes"] == "3" && events.first?["reason"] == "sampleMissing",
+           "three brief losses of actual counters are visible even when none lasts ten seconds")
+    for tick in [100.0, 110, 120] { try dropout(at: tick) }
+    expect(try f.events("intermittent_samples").count == 1, "intermittent events are rate limited")
+    try dropout(at: 200)
+    try f.at(202)
+    f.log.sleep()
+    try f.at(205)
+    f.log.wake()
+    try dropout(at: 207)
+    try dropout(at: 210)
+    expect(try f.events("intermittent_samples").count == 1, "short gaps do not accumulate across sleep")
 }

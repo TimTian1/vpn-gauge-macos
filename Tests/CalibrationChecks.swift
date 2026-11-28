@@ -42,6 +42,13 @@ func checkRelayCalibration() {
     gap = AWSamplingGap()
     expect(!gap.expired(at: 110) && gap.retains(expected, in: expected.session, at: 120),
            "a fresh baseline starts an independent gap")
+    gap = AWSamplingGap()
+    _ = gap.markValid(at: 100)
+    _ = gap.retains(expected, in: expected.session, at: 102)
+    expect(gap.markValid(at: 104), "two close readings around a brief miss can supply an interval rate")
+    _ = gap.retains(expected, in: expected.session, at: 108)
+    expect(!gap.markValid(at: 110), "too much time between the actual counter reads requires a fresh baseline")
+    checkPassiveRelayReadings(expected)
     expect(match(empty, handshake) == expected, "single non-443 peer carried the handshake")
     expect(match(empty, observe([relay, direct], up: 800, down: 2000)) == nil,
            "competing port-443 flow makes the route ambiguous")
@@ -63,4 +70,68 @@ func checkRelayCalibration() {
     let second = flow("b", port: 8443, up: 420, down: 380)
     expect(match(empty, observe([first, second], up: 800, down: 2000)) == expected,
            "multiple connections to the same relay are attributed to one peer")
+}
+
+private func checkPassiveRelayReadings(_ relay: AWEndpoint) {
+    func row(_ key: String, port: Int, count: Double?) -> SocketRow {
+        SocketRow(key: "tcp4 " + key, local: nil, remote: (relay.peer, port), interface: "en0",
+                  state: count == nil ? "Closed" : "Established", received: count, sent: count)
+    }
+    func table(_ rows: [SocketRow]) -> AWSnapshot {
+        AWSnapshot(id: relay.session, proxyPort: relay.proxyPort, rows: rows)
+    }
+    let direct = row("closed-direct", port: 443, count: nil)
+    let active = row("relay", port: relay.port, count: 10)
+    let partial = table([active, direct])
+    expect(partial.observation() == nil && partial.observation(localPort: 30213) == nil,
+           "an unrelated missing counter still invalidates a full active verification table")
+    expect(partial.passiveCounters(for: relay)?.flows.map(\.received) == [10],
+           "a closed direct socket cannot hide the counters of a previously proved relay")
+    var unknown = direct
+    unknown.remote = nil
+    expect(table([active, unknown]).passiveCounters(for: relay) == nil &&
+           table([active, row("closed-relay", port: relay.port, count: nil)]).passiveCounters(for: relay) == nil &&
+           table([active, active]).passiveCounters(for: relay) == nil,
+           "ambiguous, incomplete, or duplicate rows for the measured peer leave its speed blank")
+    var changed = relay
+    changed.session = "replacement"
+    expect(partial.passiveCounters(for: changed) == nil, "a peer from another proxy session cannot supply bytes")
+
+    func baseline(_ tables: [AWSnapshot], budget: TimeInterval = 2) -> (accepted: Bool, reads: Int) {
+        let dictionary = Thread.current.threadDictionary
+        let saved = dictionary[ProbeBudget.threadKey]
+        dictionary[ProbeBudget.threadKey] = ProbeBudget(timeout: budget, isCancelled: { false })
+        defer { dictionary[ProbeBudget.threadKey] = saved }
+        var reads = 0
+        let value = awHandshakeBaseline(for: relay) {
+            defer { reads += 1 }
+            return reads < tables.count ? tables[reads] : nil
+        }
+        return (value != nil, reads)
+    }
+    let complete = table([active])
+    let switched = AWSnapshot(id: "switched", proxyPort: relay.proxyPort, rows: [active])
+    expect(baseline([partial, complete]) == (true, 2) && baseline([complete]) == (true, 1),
+           "only a fresh complete table can establish the pre-handshake baseline")
+    expect(baseline([partial, partial, complete]) == (false, 2) && baseline([partial, switched]) == (false, 2) &&
+           baseline([partial, complete], budget: 0.1) == (false, 1) && baseline([switched, complete]) == (false, 1) &&
+           baseline([table([active, active, direct]), complete]) == (false, 1),
+           "baseline retry cannot exceed the budget, hide ambiguity, or follow an altered session")
+
+    let monitor = AWMonitor { _, _, _ in relay }
+    let clean = AWCapture.verified(table([active]))
+    var baseline = monitor.sample(clean)
+    let deadline = ProcessInfo.processInfo.systemUptime + 2
+    while baseline.reading == nil && ProcessInfo.processInfo.systemUptime < deadline {
+        Thread.sleep(forTimeInterval: 0.002)
+        baseline = monitor.sample(clean)
+    }
+    expect(baseline.diagnostic == .baseline, "a newly proved relay establishes its own counter baseline")
+    let blank = monitor.sample(.missingCounters(session: relay.session))
+    expect(blank.diagnostic == .sampleMissing && blank.transient && blank.reading == nil,
+           "the missing interval publishes no stale or synthetic rate")
+    let fresh = row("relay", port: relay.port, count: 25)
+    let recovered = monitor.sample(.verified(table([fresh, direct])))
+    expect(recovered.diagnostic == .ready && (recovered.reading?.down ?? 0) > 0 && recovered.reading?.bytes == 30,
+           "after a brief gap the next real counters recover immediately and count exactly the observed delta")
 }

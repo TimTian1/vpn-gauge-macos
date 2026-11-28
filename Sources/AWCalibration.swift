@@ -78,6 +78,17 @@ func calibrateAW(session: String, port: Int, isCancelled: @escaping () -> Bool) 
     return nil
 }
 
+// Start the comparison from a complete table taken before the handshake. A
+// known short-lived counter gap may consume one extra read of the same session.
+func awHandshakeBaseline(for endpoint: AWEndpoint, read: () -> AWSnapshot? = awSnapshot) -> AWObservation? {
+    guard let first = read(), first.id == endpoint.session, first.proxyPort == endpoint.proxyPort else { return nil }
+    if let complete = first.observation() { return complete }
+    guard let budget = ProbeBudget.current, budget.stopState == nil, budget.remaining >= awCounterTimeout,
+          first.hasOnlyClosedHTTPSCounterGaps, let second = read(), second.id == endpoint.session,
+          second.proxyPort == endpoint.proxyPort, budget.stopState == nil else { return nil }
+    return second.observation()
+}
+
 final class AWProof {
     private struct VerifiedTunnel {
         let localPort: Int
@@ -90,11 +101,14 @@ final class AWProof {
 
     let endpoint: AWEndpoint
     private let observe: (Int?) -> AWObservation?
+    private let readBaseline: () -> AWObservation?
     private var before: AWObservation?
     private var verified: VerifiedTunnel?
 
     init(_ endpoint: AWEndpoint, observe: ((Int?) -> AWObservation?)? = nil) {
         self.endpoint = endpoint
+        if let observe { readBaseline = { observe(nil) } }
+        else { readBaseline = { awHandshakeBaseline(for: endpoint) } }
         self.observe = observe ?? { port in
             guard let live = awSnapshot(), live.id == endpoint.session,
                   live.proxyPort == endpoint.proxyPort else { return nil }
@@ -104,7 +118,7 @@ final class AWProof {
         }
     }
 
-    func prepare() { before = observe(nil) }
+    func prepare() { before = readBaseline() }
 
     func check(_ port: Int) -> String? {
         verified = nil
@@ -150,17 +164,34 @@ final class AWProof {
 // It never supplies bytes or authorizes an active probe.
 struct AWSamplingGap {
     private var deadline: TimeInterval?
+    private var lastValid: TimeInterval?
+    private let grace: TimeInterval = 5
+
+    mutating func withinGrace(at now: TimeInterval) -> Bool {
+        if deadline == nil { deadline = now + grace }
+        return !expired(at: now)
+    }
 
     mutating func retains(_ endpoint: AWEndpoint?, in session: String, at now: TimeInterval) -> Bool {
         guard let endpoint, endpoint.session == session else { return false }
-        if deadline == nil { deadline = now + 5 }
-        return !expired(at: now)
+        return withinGrace(at: now)
     }
 
     func expired(at now: TimeInterval) -> Bool {
         deadline.map { now >= $0 } ?? false
     }
+
+    // Bridge a missing sample only if the two actual counter reads are close.
+    mutating func markValid(at now: TimeInterval) -> Bool {
+        defer { lastValid = now; deadline = nil }
+        guard deadline != nil else { return true }
+        guard let lastValid else { return false }
+        return now > lastValid && now - lastValid <= grace
+    }
 }
+
+typealias AWSample = (label: String, endpoint: AWEndpoint?, reading: TrafficReading?, transient: Bool,
+                      diagnostic: DiagnosticReason)
 
 final class AWMonitor {
     private var sessionID: String?
@@ -172,10 +203,15 @@ final class AWMonitor {
     private var nextAttempt = Date.distantPast
     private var nextVerification = Date.distantPast
     private var meter = FlowMeter()
+    private let calibrate: (String, Int, @escaping () -> Bool) -> AWEndpoint?
     private let verification = DispatchQueue(label: "VPNGauge.relayVerification", qos: .utility)
     private let resultLock = NSLock()
     private var verificationID: UUID?
     private var result: (String, AWEndpoint?)?
+
+    init(calibrate: @escaping (String, Int, @escaping () -> Bool) -> AWEndpoint? = calibrateAW) {
+        self.calibrate = calibrate
+    }
 
     func refresh() {
         nextAttempt = .distantPast
@@ -196,8 +232,18 @@ final class AWMonitor {
         refresh()
     }
 
-    func sample(_ capture: AWCapture = awCapture()) -> (label: String, endpoint: AWEndpoint?, reading: TrafficReading?,
-                                                        transient: Bool, diagnostic: DiagnosticReason) {
+    private func missingCounters(in session: String, at now: TimeInterval) -> AWSample {
+        meter.missing(at: now)
+        if gap.retains(endpoint, in: session, at: now) {
+            return ("阿伟云 · 暂缺采样", endpoint, nil, true, .sampleMissing)
+        }
+        // Let an in-flight verification use its own fresh observations through
+        // a brief read failure. An expired gap still discards its result.
+        if !gap.withinGrace(at: now) { resetSamplingBaseline() }
+        return ("阿伟云 · 暂缺采样", nil, nil, false, .sampleMissing)
+    }
+
+    func sample(_ capture: AWCapture = awCapture()) -> AWSample {
         let id: String
         switch capture {
         case let .inactive(reason):
@@ -215,17 +261,9 @@ final class AWMonitor {
             meter = FlowMeter()
         }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let snapshot = capture.snapshot, let counters = snapshot.observation() else {
-            meter.resetBaseline()
-            if gap.retains(endpoint, in: id, at: now) {
-                return ("阿伟云 · 暂缺采样", endpoint, nil, true, .sampleMissing)
-            }
-            resetSamplingBaseline()
-            return ("阿伟云 · 暂缺采样", nil, nil, false, .sampleMissing)
-        }
+        guard let snapshot = capture.snapshot else { return missingCounters(in: id, at: now) }
         // If the next tick returned late, expiry still requires a new proof.
         if gap.expired(at: now) { resetSamplingBaseline() }
-        gap = AWSamplingGap()
         let proxyPort = snapshot.proxyPort
         resultLock.lock()
         let received = result
@@ -244,13 +282,18 @@ final class AWMonitor {
             retryDelay = endpoint == nil ? min(300, retryDelay * 2) : 30
             nextVerification = Date().addingTimeInterval(180)
         }
+        let counters: AWObservation?
+        if let endpoint { counters = snapshot.passiveCounters(for: endpoint) }
+        else { counters = snapshot.observation() }
+        guard let counters else { return missingCounters(in: id, at: now) }
+        if !gap.markValid(at: now) { meter.resetBaseline() }
         if !busy && ((endpoint == nil && Date() >= nextAttempt) || (endpoint != nil && Date() >= nextVerification)) {
             let token = UUID()
             resultLock.lock()
             verificationID = token
             resultLock.unlock()
             verification.async { [self] in
-                let found = calibrateAW(session: id, port: proxyPort) {
+                let found = calibrate(id, proxyPort) {
                     self.resultLock.lock()
                     defer { self.resultLock.unlock() }
                     return self.verificationID != token
