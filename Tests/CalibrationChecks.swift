@@ -21,8 +21,17 @@ func checkRelayCalibration() {
     let unreadable = AWCapture.missingCounters(session: expected.session)
     expect(unreadable.sessionID == expected.session && unreadable.snapshot == nil,
            "an unreadable counter table identifies the session but supplies no proof or bytes")
-    expect(AWCapture.inactive.sessionID == nil && AWCapture.inactive.snapshot == nil,
-           "a disabled proxy or mismatched listener provides neither a session nor a snapshot")
+    let monitor = AWMonitor()
+    let missing = monitor.sample(unreadable)
+    expect(missing.diagnostic == .sampleMissing && missing.endpoint == nil && missing.reading == nil,
+           "a missing counter table carries its reason through sampling without reporting zero traffic")
+    for reason: DiagnosticReason in [.noVPN, .awSettingsUnavailable, .awCoreUnavailable, .awListenerMismatch, .unknown] {
+        let inactive = AWCapture.inactive(reason)
+        let sample = monitor.sample(inactive)
+        expect(inactive.sessionID == nil && inactive.snapshot == nil && sample.diagnostic == reason &&
+               sample.endpoint == nil && sample.reading == nil,
+               "an unverified proxy retains its diagnostic reason but supplies no identity, proof or speed")
+    }
     var gap = AWSamplingGap()
     expect(!gap.retains(nil, in: expected.session, at: 90), "no hold without prior verification")
     expect(gap.retains(expected, in: expected.session, at: 100), "retain display identity on first miss")

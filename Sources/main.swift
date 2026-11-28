@@ -9,15 +9,21 @@ private func byteText(_ n: Double, rate: Bool = false) -> String {
     return String(format: "%.*f %@%@", digits, scaled, units[index], rate ? "/s" : "")
 }
 
+private func displayRate(_ value: Double?) -> Double? {
+    guard let value, value.isFinite, value >= 0 else { return nil }
+    return value
+}
+
 private struct ActiveSource: Equatable {
     var config: ControllerConfig?
     var endpoint: AWEndpoint?
-    var label: String
+    var client: DiagnosticClient
 }
 
 private struct LiveSample {
     var source: ActiveSource
     var summary: String
+    var diagnostic: DiagnosticReason
     var reading: TrafficReading?
     var setupAction: ClashMiSetupAction?
     var transient = false
@@ -59,12 +65,14 @@ private final class Monitor: @unchecked Sendable {
             nextPortCheck = .distantPast
             if let lastClashReading, ProcessInfo.processInfo.systemUptime - lastClashReading < 5,
                let previous, (previous.config?.proxyPort ?? 0) > 0 {
-                return LiveSample(source: previous, summary: "Clash Mi · 暂缺采样", transient: true)
+                return LiveSample(source: previous, summary: "Clash Mi · 暂缺采样",
+                                  diagnostic: .controllerUnavailable, transient: true)
             }
             runtimePort = nil
             effective.proxyPort = 0
-            let source = ActiveSource(config: effective, endpoint: nil, label: config.label)
-            return LiveSample(source: source, summary: "Clash Mi · 无法访问统计接口", setupAction: .reselect)
+            let source = ActiveSource(config: effective, endpoint: nil, client: .clashMi)
+            return LiveSample(source: source, summary: "Clash Mi · 无法访问统计接口",
+                              diagnostic: .controllerUnavailable, setupAction: .reselect)
         }
 
         // Read traffic before querying optional speed-test settings. Either API
@@ -79,20 +87,22 @@ private final class Monitor: @unchecked Sendable {
             effective.proxyPort = runtimePort ?? 0
         }
 
-        let source = ActiveSource(config: effective, endpoint: nil, label: config.label)
+        let source = ActiveSource(config: effective, endpoint: nil, client: .clashMi)
+        let diagnostic: DiagnosticReason = reading.elapsed == nil ? .baseline : .ready
         if effective.proxyPort == 0 {
             if runtimePort == 0 {
-                return LiveSample(source: source, summary: "Clash Mi · 请开启 HTTP 或混合端口", reading: reading)
+                return LiveSample(source: source, summary: "Clash Mi · 请开启 HTTP 或混合端口",
+                                  diagnostic: diagnostic, reading: reading)
             }
-            return LiveSample(source: source, summary: "Clash Mi · 无法读取测速端口", reading: reading,
-                              setupAction: .reselect)
+            return LiveSample(source: source, summary: "Clash Mi · 无法读取测速端口",
+                              diagnostic: diagnostic, reading: reading, setupAction: .reselect)
         }
-        return LiveSample(source: source, summary: config.label, reading: reading)
+        return LiveSample(source: source, summary: config.label, diagnostic: diagnostic, reading: reading)
     }
 
     func sample() -> LiveSample {
         let mi = clashMiIsActive()
-        if mi && previous?.label == "阿伟云" {
+        if mi && previous?.client == .aw {
             tunnel.resetSamplingBaseline()
             tunnel = AWMonitor()
         }
@@ -105,11 +115,13 @@ private final class Monitor: @unchecked Sendable {
                 sample = sampleClashMi(config, discoverPort: true)
             case nil:
                 controller = nil
-                let source = ActiveSource(config: nil, endpoint: nil, label: "Clash Mi")
+                let source = ActiveSource(config: nil, endpoint: nil, client: .clashMi)
                 if ClashMiAccess.hasSelection {
-                    sample = LiveSample(source: source, summary: "Clash Mi · 无法读取所选配置", setupAction: .reselect)
+                    sample = LiveSample(source: source, summary: "Clash Mi · 无法读取所选配置",
+                                        diagnostic: .configurationUnreadable, setupAction: .reselect)
                 } else {
-                    sample = LiveSample(source: source, summary: "Clash Mi · 需要连接配置", setupAction: .connect)
+                    sample = LiveSample(source: source, summary: "Clash Mi · 需要连接配置",
+                                        diagnostic: .needsConfiguration, setupAction: .connect)
                 }
             }
             previous = sample.source
@@ -117,9 +129,15 @@ private final class Monitor: @unchecked Sendable {
         }
         controller = nil
         let sample = tunnel.sample()
-        let source = ActiveSource(config: nil, endpoint: sample.endpoint, label: "阿伟云")
+        let client: DiagnosticClient
+        switch sample.diagnostic {
+        case .sampleMissing, .identifyingRelay, .unverifiedRelay, .baseline, .ready: client = .aw
+        default: client = .unrecognized
+        }
+        let source = ActiveSource(config: nil, endpoint: sample.endpoint, client: client)
         previous = source
-        return LiveSample(source: source, summary: sample.label, reading: sample.reading, transient: sample.transient)
+        return LiveSample(source: source, summary: sample.label, diagnostic: sample.diagnostic,
+                          reading: sample.reading, transient: sample.transient)
     }
 }
 
@@ -146,6 +164,15 @@ private struct Measurement {
     var up: Double?
     var node: String?
     var issue: String?
+
+    var diagnosticFailure: DiagnosticProbeFailure? {
+        guard let issue else { return nil }
+        if issue == "节点已切换，请重测" { return .nodeChanged }
+        if issue == "测速已取消" { return .cancelled }
+        if issue.contains("超时") { return .timedOut }
+        if issue.contains("路径未确认") || issue == "等待可验证的 VPN 路径" { return .pathUnverified }
+        return .transferFailed
+    }
 }
 private func testSource(_ source: ActiveSource, run: ProbeRun,
                         update: (ProbeStage, Double, String) -> Void) -> Measurement {
@@ -163,6 +190,7 @@ private func testSource(_ source: ActiveSource, run: ProbeRun,
 private final class App: NSObject, NSApplicationDelegate {
     private var ui: WidgetUI!
     private let monitor = Monitor()
+    private let diagnostics = TelemetryDiagnostics()
     private let polling = DispatchQueue(label: "VPNGauge.statistics", qos: .utility)
     private var timer: Timer?
     private var pollingNow = false
@@ -178,6 +206,7 @@ private final class App: NSObject, NSApplicationDelegate {
     private var schedule = ProbeSchedule()
     private let probeWorker = DispatchQueue(label: "VPNGauge.measurement", qos: .utility)
     private var watchdogReported: ProbeRun?
+    private var manualDiagnostic: (run: ProbeRun, client: DiagnosticClient)?
     private var deadlineTimer: DispatchSourceTimer?
     private var measurementActivity: NSObjectProtocol?
     private var lastLatency = Date.distantPast
@@ -189,9 +218,11 @@ private final class App: NSObject, NSApplicationDelegate {
     private var choosingConfig = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        diagnostics.start()
         ui = WidgetUI()
         ui.onSpeedTest = { [weak self] in self?.requestBandwidth() }
         ui.onClashMiSetup = { [weak self] in self?.chooseClashMi() }
+        ui.onShowDiagnostics = { [weak self] in self?.showDiagnostics() }
         ui.onRefresh = { [weak self] in
             guard let self else { return }
             self.nextLatency = .distantPast
@@ -214,6 +245,42 @@ private final class App: NSObject, NSApplicationDelegate {
         ui?.reveal()
         return true
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        invalidateProbes()
+        diagnostics.stop()
+    }
+
+    private func showDiagnostics() {
+        guard let url = try? diagnostics.openLog() else { showLogError(); return }
+        let workspace = NSWorkspace.shared
+        if let editor = workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") {
+            workspace.open([url], withApplicationAt: editor, configuration: .init()) { [weak self] _, error in
+                if error != nil { Task { @MainActor in self?.showLogError() } }
+            }
+        } else if !workspace.open(url) {
+            showLogError()
+        }
+    }
+
+    private func showLogError() {
+        let alert = NSAlert()
+        alert.messageText = "无法打开诊断日志"
+        alert.informativeText = "请确认本机日志文件夹可以访问，然后重试。"
+        alert.runModal()
+    }
+
+    private func finishManualDiagnostic(_ run: ProbeRun, failure: DiagnosticProbeFailure?) {
+        guard let active = manualDiagnostic, active.run === run else { return }
+        if let failure { diagnostics.bandwidthFailed(client: active.client, reason: failure) }
+        manualDiagnostic = nil
+    }
+
+    private func invalidateProbes() {
+        if let worker = schedule.worker { finishManualDiagnostic(worker, failure: .cancelled) }
+        schedule.invalidate()
+    }
+
     private func chooseClashMi() {
         guard !choosingConfig, !view.busy else { return }
         choosingConfig = true
@@ -224,7 +291,7 @@ private final class App: NSObject, NSApplicationDelegate {
             if selected {
                 // An outstanding sample might still refer to the old selection.
                 self.pollGeneration &+= 1
-                self.schedule.invalidate()
+                self.invalidateProbes()
                 self.disarmWatchdog()
                 self.nextLatency = .distantPast
                 self.view.canTest = false
@@ -257,11 +324,17 @@ private final class App: NSObject, NSApplicationDelegate {
     }
 
     @objc private func willSleep() {
+        guard !sleeping else { return }
         sleeping = true
+        interruptSampling()
+        diagnostics.sleep()
+    }
+
+    private func interruptSampling() {
         pollGeneration &+= 1
         timer?.invalidate()
         timer = nil
-        schedule.invalidate()
+        invalidateProbes()
         disarmWatchdog()
         view.busy = false
         view.canTest = false
@@ -269,8 +342,9 @@ private final class App: NSObject, NSApplicationDelegate {
 
     @objc private func didWake() {
         // Also handle a wake callback delivered without a matching willSleep.
-        willSleep()
+        interruptSampling()
         sleeping = false
+        diagnostics.wake()
         source = nil
         history = RateHistory()
         lastLatency = .distantPast
@@ -304,6 +378,7 @@ private final class App: NSObject, NSApplicationDelegate {
     private func tick() {
         guard !sleeping, !pollingNow else { return }
         pollingNow = true
+        diagnostics.pollStarted()
         let generation = pollGeneration
         let started = ProcessInfo.processInfo.systemUptime
         let monitor = self.monitor
@@ -328,7 +403,7 @@ private final class App: NSObject, NSApplicationDelegate {
             history = RateHistory()
             view = WidgetSnapshot()
             clearCapacity()
-            schedule.invalidate()
+            invalidateProbes()
             disarmWatchdog()
             probeStatus = ""
             nextLatency = .distantPast
@@ -337,16 +412,19 @@ private final class App: NSObject, NSApplicationDelegate {
         summary = sample.summary
         view.setupAction = sample.setupAction
         let r = sample.reading
-        cadence.observe(down: r?.down, up: r?.up, elapsed: r?.elapsed, forceFast: view.busy)
+        let down = displayRate(r?.down)
+        let up = displayRate(r?.up)
+        diagnostics.observe(client: sample.source.client, reason: sample.diagnostic, download: down, upload: up)
+        cadence.observe(down: down, up: up, elapsed: r?.elapsed, forceFast: view.busy)
         if Date().timeIntervalSince(lastLatency) >= cadence.automaticLatencyInterval + 60 { view.latency = "—" }
-        view.download = r?.down.map { byteText($0, rate: true) } ?? "—"
-        view.upload = r?.up.map { byteText($0, rate: true) } ?? "—"
+        view.download = down.map { byteText($0, rate: true) } ?? "—"
+        view.upload = up.map { byteText($0, rate: true) } ?? "—"
         if !sample.transient { view.total = r.map { byteText($0.bytes) } ?? "—" }
         // A short gap in the passive counters does not invalidate an active
         // route. The measurement worker verifies its own connection before use.
         view.canTest = (r != nil || sample.transient) &&
             (sample.source.endpoint != nil || (sample.source.config?.proxyPort ?? 0) > 0)
-        history.append(down: r?.down, up: r?.up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime)
+        history.append(down: down, up: up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime)
         view.downSamples = history.down
         view.upSamples = history.up
         if view.canTest && !choosingConfig && measureOnLaunch {
@@ -354,7 +432,7 @@ private final class App: NSObject, NSApplicationDelegate {
             requestBandwidth()
         }
         if r == nil && !sample.transient {
-            schedule.invalidate()
+            invalidateProbes()
             disarmWatchdog()
             view.busy = false
             view.latency = "—"
@@ -408,6 +486,7 @@ private final class App: NSObject, NSApplicationDelegate {
         if let worker = schedule.worker, watchdogReported !== worker,
            case let .timedOut(stage)? = worker.stopReason(at: now) {
             watchdogReported = worker
+            finishManualDiagnostic(worker, failure: .timedOut)
             if worker.bandwidth && schedule.pendingUntil == nil {
                 view.busy = false
                 view.retry = true
@@ -457,6 +536,7 @@ private final class App: NSObject, NSApplicationDelegate {
         watchdogReported = nil
         armWatchdog(userInitiated: bandwidth)
         if bandwidth {
+            manualDiagnostic = (run, source.client)
             clearCapacity()
             view.busy = true
             view.retry = false
@@ -475,6 +555,11 @@ private final class App: NSObject, NSApplicationDelegate {
                 guard self.schedule.worker === run else { return }
                 let now = probeNow()
                 self.checkWatchdog(at: now)
+                switch run.stopReason(at: now) {
+                case .timedOut: self.finishManualDiagnostic(run, failure: .timedOut)
+                case .cancelled: self.finishManualDiagnostic(run, failure: .cancelled)
+                case nil: self.finishManualDiagnostic(run, failure: result.diagnosticFailure)
+                }
                 let present = self.source == source && self.schedule.accepts(run, at: now)
                 let next = self.schedule.release(run, at: now)
                 self.disarmWatchdog()
@@ -513,7 +598,7 @@ private func diagnostic() {
         Thread.sleep(forTimeInterval: 0.4)
         live = monitor.sample()
     }
-    print("client=\(live.source.label) telemetry=\(live.reading == nil ? "unavailable" : "connected")")
+    print("client=\(live.source.client.label) telemetry=\(live.reading == nil ? "unavailable" : "connected")")
     if CommandLine.arguments.contains("--test-bandwidth") {
         let result = testSource(live.source, run: ProbeRun(bandwidth: true, at: probeNow())) { _, _, _ in }
         print("https_ms=\(result.latency.map { String(format: "%.0f", $0) } ?? "—") down_Mbps=\(result.down.map { String(format: "%.1f", $0) } ?? "—") up_Mbps=\(result.up.map { String(format: "%.1f", $0) } ?? "—")")

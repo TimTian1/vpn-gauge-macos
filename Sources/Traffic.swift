@@ -30,9 +30,8 @@ fileprivate struct SocketRow {
     var sent: Double?
 }
 
-private func awCorePID() -> pid_t? {
-    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.awcloud.client")
-    guard apps.count == 1, let app = apps.first, let bundle = app.bundleURL else { return nil }
+private func awCorePID(of app: NSRunningApplication) -> pid_t? {
+    guard let bundle = app.bundleURL else { return nil }
     let expected = bundle.appendingPathComponent("Contents/MacOS/AWCloudCore").resolvingSymlinksInPath().path
     var pids = [pid_t](repeating: 0, count: 64)
     let result = pids.withUnsafeMutableBytes { proc_listchildpids(app.processIdentifier, $0.baseAddress, Int32($0.count)) }
@@ -185,7 +184,7 @@ struct AWSnapshot {
 }
 
 enum AWCapture {
-    case inactive
+    case inactive(DiagnosticReason)
     case missingCounters(session: String)
     case verified(AWSnapshot)
 
@@ -207,11 +206,15 @@ enum AWCapture {
 // the session independently of the statistics subprocess. Only a verified
 // listener in a fresh socket table can supply a proof or byte counters.
 func awCapture() -> AWCapture {
-    guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any],
-          (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
+    guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return .inactive(.unknown) }
+    guard (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
           let host = settings["HTTPSProxy"] as? String, loopback(host),
-          let port = settings["HTTPSPort"] as? Int, (1...65535).contains(port),
-          let pid = awCorePID() else { return .inactive }
+          let port = settings["HTTPSPort"] as? Int, (1...65535).contains(port) else { return .inactive(.noVPN) }
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.awcloud.client")
+    guard !apps.isEmpty else { return .inactive(.noVPN) }
+    guard apps.count == 1, let app = apps.first, let pid = awCorePID(of: app) else {
+        return .inactive(.awCoreUnavailable)
+    }
     let prefs = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Preferences/com.awcloud.client.plist")
     guard let data = try? Data(contentsOf: prefs),
@@ -223,14 +226,16 @@ func awCapture() -> AWCapture {
           let profile = profiles.first(where: { $0["id"] as? String == current }),
           let map = profile["selectedMap"] as? [String: String], !map.isEmpty,
           let clash = config["patchClashConfig"] as? [String: Any], let mode = clash["mode"] as? String,
-          ["rule","global"].contains(mode.lowercased()) else { return .inactive }
+          ["rule","global"].contains(mode.lowercased()) else { return .inactive(.awSettingsUnavailable) }
     let identity: [String: Any] = ["pid": pid, "port": port, "profile": current, "map": map, "mode": mode]
-    guard let serialized = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else { return .inactive }
+    guard let serialized = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else {
+        return .inactive(.awSettingsUnavailable)
+    }
     let fingerprint = Data(SHA256.hash(data: serialized)).base64EncodedString()
     guard let rows = awRows(pid) else { return .missingCounters(session: fingerprint) }
     guard rows.contains(where: {
         $0.state == "Listen" && $0.local?.port == port && $0.local.map { loopback($0.host) } == true
-    }) else { return .inactive }
+    }) else { return .inactive(.awListenerMismatch) }
     return .verified(AWSnapshot(id: fingerprint, proxyPort: port, rows: rows))
 }
 

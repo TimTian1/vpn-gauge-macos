@@ -196,12 +196,16 @@ final class AWMonitor {
         refresh()
     }
 
-    func sample() -> (label: String, endpoint: AWEndpoint?, reading: TrafficReading?, transient: Bool) {
-        let capture = awCapture()
-        guard let id = capture.sessionID else {
+    func sample(_ capture: AWCapture = awCapture()) -> (label: String, endpoint: AWEndpoint?, reading: TrafficReading?,
+                                                        transient: Bool, diagnostic: DiagnosticReason) {
+        let id: String
+        switch capture {
+        case let .inactive(reason):
             if connected { resetSamplingBaseline() }
             connected = false
-            return ("等待 VPN 连接", nil, nil, false)
+            return ("等待 VPN 连接", nil, nil, false, reason)
+        case let .missingCounters(session): id = session
+        case let .verified(snapshot): id = snapshot.id
         }
         connected = true
         if id != sessionID {
@@ -214,10 +218,10 @@ final class AWMonitor {
         guard let snapshot = capture.snapshot, let counters = snapshot.observation() else {
             meter.resetBaseline()
             if gap.retains(endpoint, in: id, at: now) {
-                return ("阿伟云 · 暂缺采样", endpoint, nil, true)
+                return ("阿伟云 · 暂缺采样", endpoint, nil, true, .sampleMissing)
             }
             resetSamplingBaseline()
-            return ("阿伟云 · 暂缺采样", nil, nil, false)
+            return ("阿伟云 · 暂缺采样", nil, nil, false, .sampleMissing)
         }
         // If the next tick returned late, expiry still requires a new proof.
         if gap.expired(at: now) { resetSamplingBaseline() }
@@ -261,13 +265,15 @@ final class AWMonitor {
         }
         guard let endpoint else {
             meter.resetBaseline()
-            let text = busy || Date() >= nextAttempt ? "正在识别 TCP 节点" : "等待可验证的 TCP 节点"
-            return ("阿伟云 · " + text, nil, nil, false)
+            let identifying = busy || Date() >= nextAttempt
+            let text = identifying ? "正在识别 TCP 节点" : "等待可验证的 TCP 节点"
+            return ("阿伟云 · " + text, nil, nil, false, identifying ? .identifyingRelay : .unverifiedRelay)
         }
         let connections = counters.flows.compactMap { flow -> Connection? in
             guard endpoint.matches(flow) else { return nil }
             return Connection(id: flow.key, upload: Int64(flow.sent), download: Int64(flow.received), chains: nil, metadata: nil)
         }
-        return ("阿伟云 · TCP 节点", endpoint, meter.update(connections), false)
+        let reading = meter.update(connections)
+        return ("阿伟云 · TCP 节点", endpoint, reading, false, reading.elapsed == nil ? .baseline : .ready)
     }
 }

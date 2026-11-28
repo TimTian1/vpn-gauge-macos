@@ -180,6 +180,7 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
     var onSpeedTest: (() -> Void)?
     var onClashMiSetup: (() -> Void)?
     var onRefresh: (() -> Void)?
+    var onShowDiagnostics: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private static let size = NSSize(width: 408, height: 255)
@@ -310,10 +311,11 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
             ("测试 VPN 带宽", #selector(requestTest)),
             ("刷新监测", #selector(requestRefresh)),
             ("选择 Clash Mi 配置…", #selector(requestSetup)),
+            ("查看诊断日志", #selector(showDiagnostics)),
             ("退出 VPN 网络监测", #selector(requestQuit))
         ]
         for (index, pair) in items.enumerated() {
-            if index == 2 || index == 5 { menu.addItem(.separator()) }
+            if index == 2 || pair.1 == #selector(requestQuit) { menu.addItem(.separator()) }
             let item = NSMenuItem(title: pair.0, action: pair.1, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
@@ -406,6 +408,7 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
     }
 
     @objc private func requestRefresh() { onRefresh?() }
+    @objc private func showDiagnostics() { onShowDiagnostics?() }
     @objc private func requestQuit() { onQuit?() }
 
     // The numeric part stays prominent while long units such as Mbit/s fit at a smaller size.
