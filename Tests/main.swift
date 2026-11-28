@@ -57,6 +57,34 @@ func save(_ value: [String: Any], _ path: String) throws {
     try data.write(to: folder.appendingPathComponent(path))
 }
 try save(["control_port": port, "secret": "fixture-only"], "service.json")
+let serviceFile = folder.appendingPathComponent("service.json")
+guard let authorized = clashMiServiceConfig(at: serviceFile) else {
+    fatalError("valid selected service file did not produce a controller")
+}
+expect(authorized.host == "127.0.0.1" && authorized.port == port &&
+       authorized.secret == "fixture-only" && authorized.proxyPort == 0,
+       "selected file identifies the local controller without assuming a traffic port")
+let runtime = Controller(authorized)
+try save(["mixed-port": 31011, "port": 31012], "runtime-ports.json")
+let mixed = try runtime.runtimeProxyPort()
+expect(mixed == 31011, "prefer the runtime mixed listener when both support HTTP")
+try save(["mixed-port": 0, "port": 31022], "runtime-ports.json")
+let changed = try runtime.runtimeProxyPort()
+expect(changed == 31022, "read current HTTP port when the mixed listener is disabled")
+try save(["mixed-port": 65536, "port": -1, "socks-port": 31011], "runtime-ports.json")
+let invalid = try runtime.runtimeProxyPort()
+expect(invalid == 0, "invalid ports and a SOCKS-only listener cannot authorize an HTTP probe")
+var wrongCredential = authorized
+wrongCredential.secret = "fixture-incorrect"
+expect((try? Controller(wrongCredential).runtimeProxyPort()) == nil,
+       "a controller authentication failure is distinct from disabled listeners")
+try save(["control_port": port, "secret": ""], "service.json")
+expect(clashMiServiceConfig(at: serviceFile) == nil, "refuse a selected service file without a credential")
+for invalidPort in [0, -1, 65536] {
+    try save(["control_port": invalidPort, "secret": "fixture-only"], "service.json")
+    expect(clashMiServiceConfig(at: serviceFile) == nil, "refuse an invalid controller port")
+}
+try save(["control_port": port, "secret": "fixture-only"], "service.json")
 try save(["external-controller": "127.0.0.1:\(port)", "mixed-port": 34567, "secret": "fixture-only"],
          "service_core_patch_final.json")
 expect(activeClashMi(connected: false, folder: folder) == nil, "stale settings excluded while inactive")

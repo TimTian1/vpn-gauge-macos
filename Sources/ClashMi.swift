@@ -24,6 +24,11 @@ private struct ClashMiService: Decodable {
     let secret: String
 }
 
+enum ClashMiConnection {
+    case configured(ControllerConfig)
+    case service(ControllerConfig)
+}
+
 private struct ClashMiCore: Decodable {
     let controller: String?
     let mixed: Int?
@@ -35,9 +40,28 @@ private struct ClashMiCore: Decodable {
     }
 }
 
-private func decodeFile<T: Decodable>(_ filename: String, in folder: URL, as type: T.Type) -> T? {
-    guard let data = try? Data(contentsOf: folder.appendingPathComponent(filename)) else { return nil }
+private func decodeFile<T: Decodable>(_ url: URL, as type: T.Type) -> T? {
+    guard url.isFileURL, let data = try? Data(contentsOf: url) else { return nil }
     return try? JSONDecoder().decode(type, from: data)
+}
+
+func clashMiServiceConfig(at url: URL) -> ControllerConfig? {
+    guard let service = decodeFile(url, as: ClashMiService.self),
+          (1...65535).contains(service.control_port),
+          !service.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          service.secret.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+    // Only the selected file is authorized. Obtain the proxy port separately
+    // from the authenticated controller, and never take its host from this file.
+    return ControllerConfig(label: "Clash Mi", host: "127.0.0.1", port: service.control_port,
+                            secret: service.secret, proxyPort: 0)
+}
+
+func clashMiConnection(connected: Bool) -> ClashMiConnection? {
+    guard connected else { return nil }
+    if ClashMiAccess.hasSelection {
+        return ClashMiAccess.selectedConfig().map(ClashMiConnection.service)
+    }
+    return activeClashMi(connected: true).map(ClashMiConnection.configured)
 }
 
 func activeClashMi(connected: Bool = clashMiIsActive(), folder: URL? = nil) -> ControllerConfig? {
@@ -48,9 +72,9 @@ func activeClashMi(connected: Bool = clashMiIsActive(), folder: URL? = nil) -> C
 }
 
 func clashMiConfiguration(in folder: URL) -> ControllerConfig? {
-    guard let service = decodeFile("service.json", in: folder, as: ClashMiService.self) else { return nil }
-    let core = decodeFile("service_core_patch_final.json", in: folder, as: ClashMiCore.self)
-        ?? decodeFile("service_core_setting.json", in: folder, as: ClashMiCore.self)
+    guard let service = decodeFile(folder.appendingPathComponent("service.json"), as: ClashMiService.self) else { return nil }
+    let core = decodeFile(folder.appendingPathComponent("service_core_patch_final.json"), as: ClashMiCore.self)
+        ?? decodeFile(folder.appendingPathComponent("service_core_setting.json"), as: ClashMiCore.self)
     let endpoint = core?.controller ?? "127.0.0.1:\(service.control_port)"
     guard let separator = endpoint.lastIndex(of: ":"), let port = Int(endpoint[endpoint.index(after: separator)...]),
           port == service.control_port, (1...65535).contains(port) else { return nil }

@@ -35,6 +35,14 @@ struct Connection: Decodable {
 private struct Listing: Decodable { var connections: [Connection]? }
 private struct Proxy: Decodable { var type: String }
 private struct Catalogue: Decodable { var proxies: [String: Proxy] }
+private struct RuntimePorts: Decodable {
+    let mixed: Int?
+    let http: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case mixed = "mixed-port", http = "port"
+    }
+}
 
 // Calls run on a worker queue. Controller data never goes to disk.
 final class Controller {
@@ -57,7 +65,8 @@ final class Controller {
         let ready = DispatchSemaphore(value: 0)
         var data: Data?
     }
-    private func read<T: Decodable>(_ path: String, as: T.Type, until: TimeInterval?) throws -> T {
+    private func read<T: Decodable>(_ path: String, as: T.Type, until: TimeInterval?,
+                                    cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy) throws -> T {
         guard config.usable, let url = URL(string: "http://\(config.address):\(config.port)/\(path)") else {
             throw URLError(.badURL)
         }
@@ -65,7 +74,7 @@ final class Controller {
         let deadline = min(until ?? .infinity, budget?.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 2)
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0, budget?.stopState == nil else { throw URLError(.timedOut) }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: cachePolicy)
         request.timeoutInterval = remaining
         if !config.secret.isEmpty { request.setValue("Bearer " + config.secret, forHTTPHeaderField: "Authorization") }
         let reply = Reply()
@@ -84,6 +93,12 @@ final class Controller {
         }
         guard let data = reply.data else { throw URLError(.badServerResponse) }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func runtimeProxyPort() throws -> Int {
+        guard !config.secret.isEmpty else { throw URLError(.userAuthenticationRequired) }
+        let ports = try read("configs", as: RuntimePorts.self, until: nil, cachePolicy: .reloadIgnoringLocalCacheData)
+        return [ports.mixed, ports.http].compactMap { $0 }.first { (1...65535).contains($0) } ?? 0
     }
 
     private static let transports: Set<String> = [

@@ -1,6 +1,12 @@
 import AppKit
 import CoreGraphics
 
+enum ClashMiSetupAction {
+    case connect, reselect
+
+    var title: String { self == .connect ? "连接 Clash Mi" : "重选配置" }
+}
+
 struct WidgetSnapshot: Equatable {
     var status = "正在连接…"
     var upload = "—"
@@ -12,6 +18,8 @@ struct WidgetSnapshot: Equatable {
     var busy = false
     var retry = false
     var canTest = true
+    var setupAction: ClashMiSetupAction?
+    var choosingConfig = false
     var samplingSeconds = 1
     var timestamp = ""
     var latencyDetail = "经代理到 Cloudflare 的 HTTPS 请求往返；不含握手"
@@ -170,6 +178,7 @@ private final class DesktopPanel: NSPanel {
 @MainActor
 final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
     var onSpeedTest: (() -> Void)?
+    var onClashMiSetup: (() -> Void)?
     var onRefresh: (() -> Void)?
     var onQuit: (() -> Void)?
 
@@ -254,7 +263,7 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
         testButton.setAccessibilityLabel("测试 VPN 上传和下载带宽")
         testButton.toolTip = "通过 VPN 下载和上传测试数据，估算当前可用带宽"
         testButton.target = self
-        testButton.action = #selector(requestTest)
+        testButton.action = #selector(primaryAction)
         face.addSubview(testButton)
 
         if let button = statusItem.button {
@@ -300,10 +309,11 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
             ("始终置顶", #selector(toggleAlwaysOnTop)),
             ("测试 VPN 带宽", #selector(requestTest)),
             ("刷新监测", #selector(requestRefresh)),
+            ("选择 Clash Mi 配置…", #selector(requestSetup)),
             ("退出 VPN 网络监测", #selector(requestQuit))
         ]
         for (index, pair) in items.enumerated() {
-            if index == 2 || index == 4 { menu.addItem(.separator()) }
+            if index == 2 || index == 5 { menu.addItem(.separator()) }
             let item = NSMenuItem(title: pair.0, action: pair.1, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
@@ -312,7 +322,10 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.item(withTitle: "测试 VPN 带宽")?.isEnabled = testButton.isEnabled
+        let snapshot = previousSnapshot
+        menu.item(withTitle: "测试 VPN 带宽")?.isEnabled = snapshot?.canTest == true &&
+            snapshot?.busy == false && snapshot?.choosingConfig == false
+        menu.item(withTitle: "选择 Clash Mi 配置…")?.isEnabled = snapshot?.busy == false && snapshot?.choosingConfig == false
         menu.item(withTitle: "始终置顶")?.state = alwaysOnTop ? .on : .off
     }
 
@@ -376,7 +389,22 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
         panel.orderFrontRegardless()
     }
 
-    @objc private func requestTest() { if testButton.isEnabled { onSpeedTest?() } }
+    @objc private func primaryAction() {
+        guard testButton.isEnabled else { return }
+        if previousSnapshot?.setupAction != nil { requestSetup() }
+        else { requestTest() }
+    }
+
+    @objc private func requestTest() {
+        guard let snapshot = previousSnapshot, snapshot.canTest, !snapshot.busy, !snapshot.choosingConfig else { return }
+        onSpeedTest?()
+    }
+
+    @objc private func requestSetup() {
+        guard let snapshot = previousSnapshot, !snapshot.busy, !snapshot.choosingConfig else { return }
+        onClashMiSetup?()
+    }
+
     @objc private func requestRefresh() { onRefresh?() }
     @objc private func requestQuit() { onQuit?() }
 
@@ -406,15 +434,25 @@ final class WidgetUI: NSResponder, NSWindowDelegate, NSMenuDelegate {
             timestamp.stringValue = snapshot.timestamp
             timestamp.toolTip = snapshot.timestamp
         }
-        let enabled = snapshot.canTest && !snapshot.busy
-        let title = snapshot.busy ? "测速中…" : (snapshot.retry ? "重新测速" : "测 VPN 带宽")
+        let enabled = (snapshot.setupAction != nil || snapshot.canTest) && !snapshot.busy && !snapshot.choosingConfig
+        let title: String
+        if snapshot.choosingConfig { title = "选择配置中…" }
+        else if let setup = snapshot.setupAction { title = setup.title }
+        else if snapshot.busy { title = "测速中…" }
+        else { title = snapshot.retry ? "重新测速" : "测 VPN 带宽" }
         if testButton.isEnabled != enabled || testButton.title != title {
             testButton.isEnabled = enabled
             testButton.title = title
             testButton.needsDisplay = true
         }
-        if old?.canTest != snapshot.canTest {
-            testButton.toolTip = snapshot.canTest ? "通过 VPN 下载和上传测试数据，估算当前可用带宽" : "等待可验证的 VPN 连接"
+        if old == nil || old?.canTest != snapshot.canTest || old?.setupAction != snapshot.setupAction {
+            if let setup = snapshot.setupAction {
+                testButton.setAccessibilityLabel(setup.title)
+                testButton.toolTip = "选择 Clash Mi 的 service.json，允许组件读取连接配置"
+            } else {
+                testButton.setAccessibilityLabel("测试 VPN 上传和下载带宽")
+                testButton.toolTip = snapshot.canTest ? "通过 VPN 下载和上传测试数据，估算当前可用带宽" : "等待可验证的 VPN 连接"
+            }
         }
         if old?.status != snapshot.status { status.stringValue = snapshot.status }
         if old?.status != snapshot.status || old?.samplingSeconds != snapshot.samplingSeconds {

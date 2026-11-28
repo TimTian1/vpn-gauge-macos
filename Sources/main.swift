@@ -19,6 +19,7 @@ private struct LiveSample {
     var source: ActiveSource
     var summary: String
     var reading: TrafficReading?
+    var setupAction: ClashMiSetupAction?
 }
 
 // Each instance is confined to the statistics queue (or the synchronous diagnostic).
@@ -27,12 +28,57 @@ private final class Monitor: @unchecked Sendable {
     private var controller: Controller?
     private var meter = FlowMeter()
     private var tunnel = AWMonitor()
+    private var runtimePort: Int?
+    private var nextPortCheck = Date.distantPast
 
-    func refresh() { tunnel.refresh() }
+    func refresh() {
+        nextPortCheck = .distantPast
+        tunnel.refresh()
+    }
 
     func resetSamplingBaseline() {
         meter.resetBaseline()
+        nextPortCheck = .distantPast
         tunnel.resetSamplingBaseline()
+    }
+
+    private func sampleClashMi(_ config: ControllerConfig, discoverPort: Bool) -> LiveSample {
+        if controller?.config != config {
+            controller = Controller(config)
+            meter = FlowMeter()
+            runtimePort = nil
+            nextPortCheck = .distantPast
+        }
+        var effective = config
+        guard let controller, let flows = try? controller.proxyConnections() else {
+            meter.resetBaseline()
+            runtimePort = nil
+            nextPortCheck = .distantPast
+            effective.proxyPort = 0
+            let source = ActiveSource(config: effective, endpoint: nil, label: config.label)
+            return LiveSample(source: source, summary: "Clash Mi · 无法访问统计接口", setupAction: .reselect)
+        }
+
+        // Read traffic before querying optional speed-test settings. Either API
+        // can be unavailable independently; only the transfer needs a proxy port.
+        let reading = meter.update(flows)
+        if discoverPort || !(1...65535).contains(config.proxyPort) {
+            if Date() >= nextPortCheck {
+                runtimePort = try? controller.runtimeProxyPort()
+                nextPortCheck = Date().addingTimeInterval((runtimePort ?? 0) > 0 ? 30 : 5)
+            }
+            effective.proxyPort = runtimePort ?? 0
+        }
+
+        let source = ActiveSource(config: effective, endpoint: nil, label: config.label)
+        if effective.proxyPort == 0 {
+            if runtimePort == 0 {
+                return LiveSample(source: source, summary: "Clash Mi · 请开启 HTTP 或混合端口", reading: reading)
+            }
+            return LiveSample(source: source, summary: "Clash Mi · 无法读取测速端口", reading: reading,
+                              setupAction: .reselect)
+        }
+        return LiveSample(source: source, summary: config.label, reading: reading)
     }
 
     func sample() -> LiveSample {
@@ -41,26 +87,26 @@ private final class Monitor: @unchecked Sendable {
             tunnel.resetSamplingBaseline()
             tunnel = AWMonitor()
         }
-        let config = activeClashMi(connected: mi)
-        if let config = config {
-            let source = ActiveSource(config: config, endpoint: nil, label: config.label)
-            if previous != source {
-                meter = FlowMeter()
-                controller = Controller(config)
+        if mi {
+            let sample: LiveSample
+            switch clashMiConnection(connected: true) {
+            case let .configured(config):
+                sample = sampleClashMi(config, discoverPort: false)
+            case let .service(config):
+                sample = sampleClashMi(config, discoverPort: true)
+            case nil:
+                controller = nil
+                let source = ActiveSource(config: nil, endpoint: nil, label: "Clash Mi")
+                if ClashMiAccess.hasSelection {
+                    sample = LiveSample(source: source, summary: "Clash Mi · 无法读取所选配置", setupAction: .reselect)
+                } else {
+                    sample = LiveSample(source: source, summary: "Clash Mi · 需要连接配置", setupAction: .connect)
+                }
             }
-            previous = source
-            if let items = try? controller?.proxyConnections() {
-                return LiveSample(source: source, summary: config.label, reading: meter.update(items))
-            }
-            meter.resetBaseline()
-            return LiveSample(source: source, summary: config.label + " · 统计接口未就绪")
+            previous = sample.source
+            return sample
         }
         controller = nil
-        if mi {
-            let source = ActiveSource(config: nil, endpoint: nil, label: "Clash Mi")
-            previous = source
-            return LiveSample(source: source, summary: "Clash Mi · 等待本机统计接口")
-        }
         let sample = tunnel.sample()
         let source = ActiveSource(config: nil, endpoint: sample.endpoint, label: "阿伟云")
         previous = source
@@ -159,10 +205,12 @@ private final class App: NSObject, NSApplicationDelegate {
     private var measureOnLaunch = CommandLine.arguments.contains("--measure-once")
     private var capacityStamp = ""
     private var probeStatus = ""
+    private var choosingConfig = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ui = WidgetUI()
         ui.onSpeedTest = { [weak self] in self?.requestBandwidth() }
+        ui.onClashMiSetup = { [weak self] in self?.chooseClashMi() }
         ui.onRefresh = { [weak self] in
             guard let self else { return }
             self.nextLatency = .distantPast
@@ -177,11 +225,36 @@ private final class App: NSObject, NSApplicationDelegate {
         center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         tick()
+        if CommandLine.arguments.contains("--connect-clash-mi") {
+            DispatchQueue.main.async { self.chooseClashMi() }
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         ui?.reveal()
         return true
     }
+    private func chooseClashMi() {
+        guard !choosingConfig, !view.busy else { return }
+        choosingConfig = true
+        paint()
+        ClashMiAccess.choose { [weak self] selected in
+            guard let self else { return }
+            self.choosingConfig = false
+            if selected {
+                // An outstanding sample might still refer to the old selection.
+                self.pollGeneration &+= 1
+                self.schedule.invalidate()
+                self.disarmWatchdog()
+                self.nextLatency = .distantPast
+                self.view.canTest = false
+                let monitor = self.monitor
+                self.polling.async { monitor.refresh() }
+                self.sampleImmediately()
+            }
+            self.paint()
+        }
+    }
+
     private func clearCapacity() {
         view.upCapacity = "—"
         view.downCapacity = "—"
@@ -281,6 +354,7 @@ private final class App: NSObject, NSApplicationDelegate {
             lastLatency = .distantPast
         }
         summary = sample.summary
+        view.setupAction = sample.setupAction
         let r = sample.reading
         cadence.observe(down: r?.down, up: r?.up, elapsed: r?.elapsed, forceFast: view.busy)
         if Date().timeIntervalSince(lastLatency) >= cadence.automaticLatencyInterval + 60 { view.latency = "—" }
@@ -291,7 +365,7 @@ private final class App: NSObject, NSApplicationDelegate {
         history.append(down: r?.down, up: r?.up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime)
         view.downSamples = history.down
         view.upSamples = history.up
-        if view.canTest && measureOnLaunch {
+        if view.canTest && !choosingConfig && measureOnLaunch {
             measureOnLaunch = false
             requestBandwidth()
         }
@@ -305,12 +379,13 @@ private final class App: NSObject, NSApplicationDelegate {
             clearCapacity()
         } else if !view.busy && schedule.worker == nil && Date() >= nextLatency.addingTimeInterval(cadence.automaticLatencyInterval - 60) {
             nextLatency = Date().addingTimeInterval(60)
-            if view.canTest { startTest(bandwidth: false) }
+            if view.canTest && !choosingConfig { startTest(bandwidth: false) }
         }
         paint()
     }
     private func paint() {
         view.status = summary
+        view.choosingConfig = choosingConfig
         view.samplingSeconds = Int(cadence.interval)
         if view.busy, schedule.pendingUntil != nil { view.timestamp = "正在准备测速" }
         else if view.busy, let worker = schedule.worker { view.timestamp = worker.progress() }
@@ -360,7 +435,7 @@ private final class App: NSObject, NSApplicationDelegate {
     }
 
     private func requestBandwidth() {
-        guard view.canTest, !view.busy else { return }
+        guard view.canTest, !view.busy, !choosingConfig else { return }
         sampleImmediately()
         if schedule.worker != nil {
             guard schedule.queueManual() else { return }

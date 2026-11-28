@@ -11,7 +11,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/proxies":
+        if self.path == "/configs":
+            if self.headers.get("Authorization") != "Bearer fixture-only":
+                self.send_error(401)
+                return
+            body = json.loads((root / "runtime-ports.json").read_text())
+        elif self.path == "/proxies":
             kinds = {"Node": "Hysteria2", "Bypass": "Direct", "Group": "Selector",
                      "Block": "Reject", "Experimental": "Unrecognized"}
             body = {"proxies": {k: {"type": v} for k, v in kinds.items()}}
