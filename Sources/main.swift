@@ -20,6 +20,7 @@ private struct LiveSample {
     var summary: String
     var reading: TrafficReading?
     var setupAction: ClashMiSetupAction?
+    var transient = false
 }
 
 // Each instance is confined to the statistics queue (or the synchronous diagnostic).
@@ -30,6 +31,7 @@ private final class Monitor: @unchecked Sendable {
     private var tunnel = AWMonitor()
     private var runtimePort: Int?
     private var nextPortCheck = Date.distantPast
+    private var lastClashReading: TimeInterval?
 
     func refresh() {
         nextPortCheck = .distantPast
@@ -38,6 +40,7 @@ private final class Monitor: @unchecked Sendable {
 
     func resetSamplingBaseline() {
         meter.resetBaseline()
+        lastClashReading = nil
         nextPortCheck = .distantPast
         tunnel.resetSamplingBaseline()
     }
@@ -46,14 +49,19 @@ private final class Monitor: @unchecked Sendable {
         if controller?.config != config {
             controller = Controller(config)
             meter = FlowMeter()
+            lastClashReading = nil
             runtimePort = nil
             nextPortCheck = .distantPast
         }
         var effective = config
         guard let controller, let flows = try? controller.proxyConnections() else {
             meter.resetBaseline()
-            runtimePort = nil
             nextPortCheck = .distantPast
+            if let lastClashReading, ProcessInfo.processInfo.systemUptime - lastClashReading < 5,
+               let previous, (previous.config?.proxyPort ?? 0) > 0 {
+                return LiveSample(source: previous, summary: "Clash Mi · 暂缺采样", transient: true)
+            }
+            runtimePort = nil
             effective.proxyPort = 0
             let source = ActiveSource(config: effective, endpoint: nil, label: config.label)
             return LiveSample(source: source, summary: "Clash Mi · 无法访问统计接口", setupAction: .reselect)
@@ -62,6 +70,7 @@ private final class Monitor: @unchecked Sendable {
         // Read traffic before querying optional speed-test settings. Either API
         // can be unavailable independently; only the transfer needs a proxy port.
         let reading = meter.update(flows)
+        lastClashReading = reading.sampledAt
         if discoverPort || !(1...65535).contains(config.proxyPort) {
             if Date() >= nextPortCheck {
                 runtimePort = try? controller.runtimeProxyPort()
@@ -110,7 +119,7 @@ private final class Monitor: @unchecked Sendable {
         let sample = tunnel.sample()
         let source = ActiveSource(config: nil, endpoint: sample.endpoint, label: "阿伟云")
         previous = source
-        return LiveSample(source: source, summary: sample.label, reading: sample.reading)
+        return LiveSample(source: source, summary: sample.label, reading: sample.reading, transient: sample.transient)
     }
 }
 
@@ -121,11 +130,11 @@ private struct RouteProbe {
         if let c = source.config, c.usable, (1...65535).contains(c.proxyPort) {
             let controller = Controller(c)
             proxy = "http://\(c.address):\(c.proxyPort)"
-            test = TestPath { controller.path(localPort: $0) }
+            test = TestPath(check: controller.path(localPort:), recheck: controller.path(localPort:))
         } else if let endpoint = source.endpoint {
             let proof = AWProof(endpoint)
             proxy = endpoint.proxy
-            test = TestPath(proof.check)
+            test = TestPath(check: proof.check, recheck: proof.recheck)
             test.prepare = proof.prepare
             test.finish = proof.finish
         } else { return nil }
@@ -141,41 +150,13 @@ private struct Measurement {
 private func testSource(_ source: ActiveSource, run: ProbeRun,
                         update: (ProbeStage, Double, String) -> Void) -> Measurement {
     guard let probe = RouteProbe(source) else { return Measurement(issue: "等待可验证的 VPN 路径") }
-    var result = Measurement()
-    for stage in run.bandwidth ? ProbeStage.allCases : [.latency] {
-        guard run.beginStage(stage) else { break }
-        let attempts = run.bandwidth && source.endpoint != nil ? 3 : 1
-        var response = ProbeResult(state: -1, value: 0)
-        for attempt in 0..<attempts {
-            let remaining = run.remaining()
-            guard remaining > 0 else { break }
-            response = probe.test.measure(mode: Int32(stage.rawValue), proxy: probe.proxy,
-                                          timeout: remaining, isCancelled: { run.stopReason() != nil })
-            // Ambiguous pre-request attribution can be retried within this stage's deadline.
-            if response.state != -2 || attempt + 1 == attempts { break }
-            Thread.sleep(forTimeInterval: min(0.15, run.remaining()))
-        }
-        if run.stopReason() != nil { break }
-        guard response.state == 0, let node = probe.test.identity else {
-            switch response.state {
-            case -4: result.issue = stage.timeoutText
-            case -3: return Measurement(issue: "节点已切换，请重测")
-            case -2: result.issue = "路径未确认，请重试"
-            default: result.issue = stage == .upload ? "上传失败，可重试" : (stage == .download ? "下载失败，可重试" : "延迟探测失败，可重试")
-            }
-            break
-        }
-        if let old = result.node, old != node { return Measurement(issue: "节点已切换，请重测") }
-        result.node = node
-        switch stage {
-        case .latency: result.latency = response.value
-        case .download: result.down = response.value
-        case .upload: result.up = response.value
-        }
-        update(stage, response.value, node)
-    }
-    if case let .timedOut(stage)? = run.stopReason() { result.issue = stage.timeoutText }
-    return result
+    let report = runProbeStages(run, retryPath: source.endpoint != nil, request: { stage, seconds, cancelled in
+        let response = probe.test.measure(mode: Int32(stage.rawValue), proxy: probe.proxy,
+                                          timeout: seconds, isCancelled: cancelled)
+        return StageResponse(state: response.state, value: response.value, node: probe.test.identity)
+    }, update: update)
+    return Measurement(latency: report.values[.latency], down: report.values[.download],
+                       up: report.values[.upload], node: report.node, issue: report.issue)
 }
 
 @MainActor
@@ -360,8 +341,11 @@ private final class App: NSObject, NSApplicationDelegate {
         if Date().timeIntervalSince(lastLatency) >= cadence.automaticLatencyInterval + 60 { view.latency = "—" }
         view.download = r?.down.map { byteText($0, rate: true) } ?? "—"
         view.upload = r?.up.map { byteText($0, rate: true) } ?? "—"
-        view.total = r.map { byteText($0.bytes) } ?? "—"
-        view.canTest = r != nil && (sample.source.endpoint != nil || (sample.source.config?.proxyPort ?? 0) > 0)
+        if !sample.transient { view.total = r.map { byteText($0.bytes) } ?? "—" }
+        // A short gap in the passive counters does not invalidate an active
+        // route. The measurement worker verifies its own connection before use.
+        view.canTest = (r != nil || sample.transient) &&
+            (sample.source.endpoint != nil || (sample.source.config?.proxyPort ?? 0) > 0)
         history.append(down: r?.down, up: r?.up, at: r?.sampledAt ?? ProcessInfo.processInfo.systemUptime)
         view.downSamples = history.down
         view.upSamples = history.up
@@ -369,7 +353,7 @@ private final class App: NSObject, NSApplicationDelegate {
             measureOnLaunch = false
             requestBandwidth()
         }
-        if r == nil {
+        if r == nil && !sample.transient {
             schedule.invalidate()
             disarmWatchdog()
             view.busy = false
@@ -377,7 +361,7 @@ private final class App: NSObject, NSApplicationDelegate {
             view.retry = false
             probeStatus = ""
             clearCapacity()
-        } else if !view.busy && schedule.worker == nil && Date() >= nextLatency.addingTimeInterval(cadence.automaticLatencyInterval - 60) {
+        } else if r != nil && !view.busy && schedule.worker == nil && Date() >= nextLatency.addingTimeInterval(cadence.automaticLatencyInterval - 60) {
             nextLatency = Date().addingTimeInterval(60)
             if view.canTest && !choosingConfig { startTest(bandwidth: false) }
         }
@@ -456,13 +440,15 @@ private final class App: NSObject, NSApplicationDelegate {
             stamp.dateFormat = "HH:mm"
             view.latencyDetail = "经代理到 Cloudflare 的 HTTPS 往返（不含握手），" + stamp.string(from: lastLatency) + " 测得"
         case .download:
-            capacityNode = node
             view.downCapacity = String(format: "%.1f Mbps", value)
+        case .upload:
+            view.upCapacity = String(format: "%.1f Mbps", value)
+        }
+        if stage != .latency {
+            capacityNode = node
             let time = DateFormatter()
             time.dateFormat = "HH:mm"
             capacityStamp = time.string(from: Date()) + " 测得"
-        case .upload:
-            view.upCapacity = String(format: "%.1f Mbps", value)
         }
     }
 
@@ -497,7 +483,12 @@ private final class App: NSObject, NSApplicationDelegate {
                 self.view.busy = false
                 if present {
                     if result.latency == nil && Date().timeIntervalSince(self.lastLatency) >= self.cadence.automaticLatencyInterval + 60 { self.view.latency = "—" }
-                    if result.issue == "节点已切换，请重测" { self.clearCapacity() }
+                    if result.issue == "节点已切换，请重测" {
+                        self.clearCapacity()
+                        self.view.latency = "—"
+                        self.lastLatency = .distantPast
+                        self.nextLatency = .distantPast
+                    }
                     if bandwidth {
                         self.probeStatus = result.issue ?? ""
                         self.view.retry = result.issue != nil
@@ -511,6 +502,9 @@ private final class App: NSObject, NSApplicationDelegate {
 }
 
 private func diagnostic() {
+    if ClashMiAccess.hasSelection {
+        print("saved_clashmi_link=" + (ClashMiAccess.selectedConfig() == nil ? "unavailable" : "readable"))
+    }
     let monitor = Monitor()
     var live = monitor.sample()
     // Allow asynchronous relay calibration to complete on clients without a controller.

@@ -184,12 +184,34 @@ struct AWSnapshot {
     }
 }
 
-func awSnapshot() -> AWSnapshot? {
+enum AWCapture {
+    case inactive
+    case missingCounters(session: String)
+    case verified(AWSnapshot)
+
+    var sessionID: String? {
+        switch self {
+        case .inactive: return nil
+        case let .missingCounters(session): return session
+        case let .verified(snapshot): return snapshot.id
+        }
+    }
+
+    var snapshot: AWSnapshot? {
+        if case let .verified(value) = self { return value }
+        return nil
+    }
+}
+
+// The system proxy, owning app/core PID and selected configuration identify
+// the session independently of the statistics subprocess. Only a verified
+// listener in a fresh socket table can supply a proof or byte counters.
+func awCapture() -> AWCapture {
     guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any],
           (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true,
           let host = settings["HTTPSProxy"] as? String, loopback(host),
           let port = settings["HTTPSPort"] as? Int, (1...65535).contains(port),
-          let pid = awCorePID() else { return nil }
+          let pid = awCorePID() else { return .inactive }
     let prefs = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Preferences/com.awcloud.client.plist")
     guard let data = try? Data(contentsOf: prefs),
@@ -201,12 +223,15 @@ func awSnapshot() -> AWSnapshot? {
           let profile = profiles.first(where: { $0["id"] as? String == current }),
           let map = profile["selectedMap"] as? [String: String], !map.isEmpty,
           let clash = config["patchClashConfig"] as? [String: Any], let mode = clash["mode"] as? String,
-          ["rule","global"].contains(mode.lowercased()) else { return nil }
+          ["rule","global"].contains(mode.lowercased()) else { return .inactive }
     let identity: [String: Any] = ["pid": pid, "port": port, "profile": current, "map": map, "mode": mode]
-    guard let serialized = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else { return nil }
+    guard let serialized = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else { return .inactive }
     let fingerprint = Data(SHA256.hash(data: serialized)).base64EncodedString()
-    guard let rows = awRows(pid), rows.contains(where: {
+    guard let rows = awRows(pid) else { return .missingCounters(session: fingerprint) }
+    guard rows.contains(where: {
         $0.state == "Listen" && $0.local?.port == port && $0.local.map { loopback($0.host) } == true
-    }) else { return nil }
-    return AWSnapshot(id: fingerprint, proxyPort: port, rows: rows)
+    }) else { return .inactive }
+    return .verified(AWSnapshot(id: fingerprint, proxyPort: port, rows: rows))
 }
+
+func awSnapshot() -> AWSnapshot? { awCapture().snapshot }

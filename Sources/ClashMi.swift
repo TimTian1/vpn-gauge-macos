@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SystemConfiguration
 
@@ -45,15 +46,57 @@ private func decodeFile<T: Decodable>(_ url: URL, as type: T.Type) -> T? {
     return try? JSONDecoder().decode(type, from: data)
 }
 
-func clashMiServiceConfig(at url: URL) -> ControllerConfig? {
-    guard let service = decodeFile(url, as: ClashMiService.self),
+struct ClashMiFileIdentity: Codable, Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    init?(_ entry: stat) {
+        guard entry.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = entry.st_dev
+        inode = entry.st_ino
+        birthSeconds = entry.st_birthtimespec.tv_sec
+        birthNanoseconds = entry.st_birthtimespec.tv_nsec
+    }
+}
+
+struct ClashMiServiceRead {
+    let identity: ClashMiFileIdentity
+    let config: ControllerConfig?
+}
+
+// Compare the directory entry with the open descriptor both before and after
+// reading. JSON is always decoded from that descriptor, never by reopening the path.
+func readClashMiService(at url: URL, matching expected: ClashMiFileIdentity?) -> ClashMiServiceRead? {
+    guard url.isFileURL else { return nil }
+    let path = url.path
+    var entry = stat(), opened = stat()
+    guard lstat(path, &entry) == 0, let identity = ClashMiFileIdentity(entry),
+          expected == nil || identity == expected else { return nil }
+    let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { _ = close(fd) }
+    guard fstat(fd, &opened) == 0, ClashMiFileIdentity(opened) == identity else { return nil }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+    let data: Data
+    do { data = try handle.readToEnd() ?? Data() } catch { return nil }
+    guard lstat(path, &entry) == 0, ClashMiFileIdentity(entry) == identity else { return nil }
+    guard let service = try? JSONDecoder().decode(ClashMiService.self, from: data),
           (1...65535).contains(service.control_port),
           !service.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          service.secret.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-    // Only the selected file is authorized. Obtain the proxy port separately
-    // from the authenticated controller, and never take its host from this file.
-    return ControllerConfig(label: "Clash Mi", host: "127.0.0.1", port: service.control_port,
-                            secret: service.secret, proxyPort: 0)
+          service.secret.rangeOfCharacter(from: .controlCharacters) == nil else {
+        // The writer may be updating this same file in place. Its identity and
+        // read grant are still valid, and a later sample can see the full JSON.
+        return ClashMiServiceRead(identity: identity, config: nil)
+    }
+    let config = ControllerConfig(label: "Clash Mi", host: "127.0.0.1", port: service.control_port,
+                                  secret: service.secret, proxyPort: 0)
+    return ClashMiServiceRead(identity: identity, config: config)
+}
+
+func clashMiServiceConfig(at url: URL) -> ControllerConfig? {
+    readClashMiService(at: url, matching: nil)?.config
 }
 
 func clashMiConnection(connected: Bool) -> ClashMiConnection? {
@@ -61,6 +104,9 @@ func clashMiConnection(connected: Bool) -> ClashMiConnection? {
     if ClashMiAccess.hasSelection {
         return ClashMiAccess.selectedConfig().map(ClashMiConnection.service)
     }
+    // Modern macOS protects other apps' containers. Wait for an explicit
+    // single-file selection instead of asking the system from the polling loop.
+    if #available(macOS 15, *) { return nil }
     return activeClashMi(connected: true).map(ClashMiConnection.configured)
 }
 

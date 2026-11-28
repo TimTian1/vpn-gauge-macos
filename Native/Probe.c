@@ -15,8 +15,39 @@ static double now(void) {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+struct ProbeSession {
+    CURL *curl;
+    int verifiedPort;
+};
+
+ProbeSession *createProbeSession(void) {
+    pthread_once(&once, initCurl);
+    ProbeSession *session = calloc(1, sizeof(*session));
+    if (!session) return NULL;
+    session->curl = curl_easy_init();
+    if (!session->curl) { free(session); return NULL; }
+    return session;
+}
+
+void destroyProbeSession(ProbeSession *session) {
+    if (!session) return;
+    curl_easy_cleanup(session->curl);
+    free(session);
+}
+
+// libcurl calls this whenever it creates a socket, before connecting it.
+// A recycled local port therefore cannot inherit proof from a closed tunnel.
+static int openedSocket(void *opaque, curl_socket_t fd, curlsocktype purpose) {
+    (void)fd; (void)purpose;
+    ((ProbeSession *)opaque)->verifiedPort = 0;
+    return CURL_SOCKOPT_OK;
+}
+
 struct Transfer {
     RouteGate gate;
+    SessionRouteGate sessionGate;
+    ProbeSession *session;
+    int checkedPort;
     void *context;
     double start;
     ProbeCancellation isCancelled;
@@ -55,7 +86,16 @@ static int checkPath(void *opaque, char *remote, char *local, int remotePort, in
     (void)remote; (void)local; (void)remotePort;
     struct Transfer *t = opaque;
     if (shouldStop(t)) return CURL_PREREQFUNC_ABORT;
-    int accepted = t->gate(t->context, localPort);
+    // If libcurl internally replays this request, start a new measured sample
+    // instead. Its original accounting and pre-handshake snapshot are stale.
+    if (t->checkedPort || localPort <= 0) {
+        t->failure = -2;
+        return CURL_PREREQFUNC_ABORT;
+    }
+    t->checkedPort = localPort;
+    int accepted = t->sessionGate
+        ? t->sessionGate(t->context, localPort, t->session->verifiedPort == localPort)
+        : t->gate(t->context, localPort);
     if (shouldStop(t)) return CURL_PREREQFUNC_ABORT;
     if (!accepted) {
         t->failure = -2;
@@ -74,18 +114,18 @@ static size_t discard(char *data, size_t size, size_t count, void *opaque) {
     return n;
 }
 
-ProbeResult measurePathSample(int mode, const char *proxy, RouteGate gate, void *context,
-                              long timeoutMs, ProbeCancellation isCancelled, long bytes) {
+static ProbeResult performSample(ProbeSession *session, int mode, const char *proxy, RouteGate gate,
+                                 SessionRouteGate sessionGate, void *context, long timeoutMs,
+                                 ProbeCancellation isCancelled, long bytes) {
     ProbeResult result = {-1, 0};
-    if (mode < 0 || mode > 2 || !gate || !proxy || !*proxy) return result;
+    if (!session || mode < 0 || mode > 2 || (!gate && !sessionGate) || !proxy || !*proxy) return result;
     if (timeoutMs <= 0) return (ProbeResult){-4, 0};
     if (isCancelled && isCancelled(context)) return (ProbeResult){-5, 0};
     if ((mode == 0 && bytes != 0) || (mode > 0 && (bytes <= 0 || bytes > (mode == 1 ? downloadSize : uploadSize)))) return result;
     double deadline = now() + timeoutMs / 1000.0;
-    pthread_once(&once, initCurl);
-    CURL *curl = curl_easy_init();
-    if (!curl) return result;
-    struct Transfer t = {.gate = gate, .context = context, .isCancelled = isCancelled, .deadline = deadline};
+    CURL *curl = session->curl;
+    struct Transfer t = {.gate = gate, .sessionGate = sessionGate, .session = session, .context = context,
+                         .isCancelled = isCancelled, .deadline = deadline};
     char url[180];
     if (mode == 2) snprintf(url, sizeof(url), "https://speed.cloudflare.com/__up");
     else snprintf(url, sizeof(url), "https://speed.cloudflare.com/__down?bytes=%ld&nonce=%u",
@@ -108,7 +148,13 @@ ProbeResult measurePathSample(int mode, const char *proxy, RouteGate gate, void 
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &t);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &t);
-    if (curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, checkPath) != CURLE_OK ||
+    if (curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 1L) != CURLE_OK ||
+        // Newly opened tunnels need a full handshake for route attribution.
+        curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, 0L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, session->verifiedPort ? 0L : 1L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, openedSocket) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_SOCKOPTDATA, session) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, checkPath) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_PREREQDATA, &t) != CURLE_OK) goto cleanup;
     if (mode == 2) {
         payload = malloc((size_t)bytes);
@@ -131,12 +177,26 @@ ProbeResult measurePathSample(int mode, const char *proxy, RouteGate gate, void 
         result.value = mode == 0 ? elapsed * 1000 : (double)bytes * 8 / elapsed / 1e6;
     }
 cleanup:
+    session->verifiedPort = result.state == 0 ? t.checkedPort : 0;
+    curl_easy_reset(curl); // releases per-request options, retains the live connection cache
     free(payload);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     return result;
 }
 
+ProbeResult measurePathSampleInSession(ProbeSession *session, int mode, const char *proxy,
+                                      SessionRouteGate gate, void *context, long timeoutMs,
+                                      ProbeCancellation isCancelled, long bytes) {
+    return performSample(session, mode, proxy, NULL, gate, context, timeoutMs, isCancelled, bytes);
+}
+
+ProbeResult measurePathSample(int mode, const char *proxy, RouteGate gate, void *context,
+                              long timeoutMs, ProbeCancellation isCancelled, long bytes) {
+    ProbeSession *session = createProbeSession();
+    ProbeResult result = performSample(session, mode, proxy, gate, NULL, context, timeoutMs, isCancelled, bytes);
+    destroyProbeSession(session);
+    return result;
+}
 
 ProbeResult measurePathBounded(int mode, const char *proxy, RouteGate gate, void *context,
                                long timeoutMs, ProbeCancellation isCancelled) {

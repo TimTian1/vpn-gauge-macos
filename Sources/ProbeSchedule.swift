@@ -50,7 +50,13 @@ final class ProbeRun: @unchecked Sendable {
     }
 
     private func expire(at now: TimeInterval) {
-        if stopped == nil && now >= deadline { stopped = .timedOut(stage) }
+        // Intermediate transfers may use their whole stage budget. Give the
+        // worker a short window to report the timeout and start the next stage.
+        // A wedged worker is still stopped, even if a native callback never returns.
+        let handoff = bandwidth && stage != .upload ? 1.5 : 0
+        if stopped == nil && now >= min(globalDeadline, deadline + handoff) {
+            stopped = .timedOut(stage)
+        }
     }
 
     @discardableResult

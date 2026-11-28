@@ -18,6 +18,21 @@ func checkRelayCalibration() {
     let direct = flow("d1", port: 443, up: 760, down: 1980)
     let handshake = observe([relay], up: 800, down: 2000)
     let expected = AWEndpoint(peer: "relay.test", port: 8443, session: "fixture", proxyPort: 3128)
+    let unreadable = AWCapture.missingCounters(session: expected.session)
+    expect(unreadable.sessionID == expected.session && unreadable.snapshot == nil,
+           "an unreadable counter table identifies the session but supplies no proof or bytes")
+    expect(AWCapture.inactive.sessionID == nil && AWCapture.inactive.snapshot == nil,
+           "a disabled proxy or mismatched listener provides neither a session nor a snapshot")
+    var gap = AWSamplingGap()
+    expect(!gap.retains(nil, in: expected.session, at: 90), "no hold without prior verification")
+    expect(gap.retains(expected, in: expected.session, at: 100), "retain display identity on first miss")
+    expect(!gap.retains(expected, in: "replacement", at: 101), "never carry the old source through a switch")
+    expect(gap.retains(expected, in: expected.session, at: 104.9), "brief gap can preserve the verified source")
+    expect(!gap.retains(expected, in: expected.session, at: 105), "more missing samples do not renew grace")
+    expect(gap.expired(at: 109), "a delayed first recovery cannot bypass the need to reverify")
+    gap = AWSamplingGap()
+    expect(!gap.expired(at: 110) && gap.retains(expected, in: expected.session, at: 120),
+           "a fresh baseline starts an independent gap")
     expect(match(empty, handshake) == expected, "single non-443 peer carried the handshake")
     expect(match(empty, observe([relay, direct], up: 800, down: 2000)) == nil,
            "competing port-443 flow makes the route ambiguous")

@@ -56,7 +56,12 @@ func calibrateAW(session: String, port: Int, isCancelled: @escaping () -> Bool) 
     var previous: AWEndpoint?
     var matches = 0
     for _ in 0..<7 {
-        guard !isCancelled(), let before = observation(in: session) else { return nil }
+        guard !isCancelled() else { return nil }
+        let capture = awCapture()
+        guard capture.sessionID == session else { return nil }
+        // A single failed kernel read is not evidence of a changed relay.
+        // Retry within the existing attempt budget without opening a socket.
+        guard let before = capture.snapshot?.observation() else { continue }
         var found: AWEndpoint?
         let handshake = TestPath { sourcePort in
             found = inspectHandshake(before: before, port: sourcePort, session: session, proxyPort: port)
@@ -74,18 +79,87 @@ func calibrateAW(session: String, port: Int, isCancelled: @escaping () -> Bool) 
 }
 
 final class AWProof {
-    let endpoint: AWEndpoint
-    private var before: AWObservation?
-    init(_ endpoint: AWEndpoint) { self.endpoint = endpoint }
-    func prepare() {
-        before = observation(in: endpoint.session)
+    private struct VerifiedTunnel {
+        let localPort: Int
+        let localReceived: Double
+        let localSent: Double
+        // Carry forward exactly the relay sockets whose counters moved during
+        // the proved handshake, not just any current socket to the same peer.
+        let relayFlows: [AWFlow]
     }
+
+    let endpoint: AWEndpoint
+    private let observe: (Int?) -> AWObservation?
+    private var before: AWObservation?
+    private var verified: VerifiedTunnel?
+
+    init(_ endpoint: AWEndpoint, observe: ((Int?) -> AWObservation?)? = nil) {
+        self.endpoint = endpoint
+        self.observe = observe ?? { port in
+            guard let live = awSnapshot(), live.id == endpoint.session,
+                  live.proxyPort == endpoint.proxyPort else { return nil }
+            // With a port this also proves there is exactly one established
+            // accepted loopback connection for that port in this same read.
+            return live.observation(localPort: port)
+        }
+    }
+
+    func prepare() { before = observe(nil) }
+
     func check(_ port: Int) -> String? {
-        guard let before, inspectHandshake(before: before, port: port, session: endpoint.session,
-                                            proxyPort: endpoint.proxyPort) == endpoint else { return nil }
+        verified = nil
+        guard let baseline = before else { return nil }
+        before = nil
+        guard let live = observe(port), let received = live.localReceived, let sent = live.localSent,
+              observedPeer(before: baseline, during: live, session: endpoint.session,
+                           proxyPort: endpoint.proxyPort) == endpoint else { return nil }
+        let old = Dictionary(baseline.flows.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        let relays = live.flows.filter { flow in
+            guard endpoint.matches(flow) else { return false }
+            return flow.sent > (old[flow.key]?.sent ?? 0) || flow.received > (old[flow.key]?.received ?? 0)
+        }
+        guard !relays.isEmpty else { return nil }
+        verified = VerifiedTunnel(localPort: port, localReceived: received, localSent: sent, relayFlows: relays)
         return endpoint.session
     }
-    func finish() -> Bool { awSnapshot()?.id == endpoint.session }
+
+    // The native gate calls this only when the original CONNECT and TLS
+    // connection is still in use. An unrelated connection cannot inherit it.
+    func recheck(_ port: Int) -> String? {
+        before = nil
+        let prior = verified
+        verified = nil
+        guard let prior, prior.localPort == port, let live = observe(port),
+              let received = live.localReceived, let sent = live.localSent,
+              received >= prior.localReceived, sent >= prior.localSent else { return nil }
+        let currents = Dictionary(live.flows.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        var relays: [AWFlow] = []
+        for old in prior.relayFlows {
+            guard let flow = currents[old.key], endpoint.matches(flow),
+                  flow.sent >= old.sent, flow.received >= old.received else { return nil }
+            relays.append(flow)
+        }
+        verified = VerifiedTunnel(localPort: port, localReceived: received, localSent: sent, relayFlows: relays)
+        return endpoint.session
+    }
+
+    func finish() -> Bool { observe(nil) != nil }
+}
+
+// A missing sample may briefly retain a previously proved display identity.
+// It never supplies bytes or authorizes an active probe.
+struct AWSamplingGap {
+    private var deadline: TimeInterval?
+
+    mutating func retains(_ endpoint: AWEndpoint?, in session: String, at now: TimeInterval) -> Bool {
+        guard let endpoint, endpoint.session == session else { return false }
+        if deadline == nil { deadline = now + 5 }
+        return !expired(at: now)
+    }
+
+    func expired(at now: TimeInterval) -> Bool {
+        deadline.map { now >= $0 } ?? false
+    }
 }
 
 final class AWMonitor {
@@ -93,6 +167,7 @@ final class AWMonitor {
     private var endpoint: AWEndpoint?
     private var meteredEndpoint: AWEndpoint?
     private var connected = false
+    private var gap = AWSamplingGap()
     private var retryDelay: TimeInterval = 30
     private var nextAttempt = Date.distantPast
     private var nextVerification = Date.distantPast
@@ -116,17 +191,18 @@ final class AWMonitor {
         result = nil
         resultLock.unlock()
         endpoint = nil
+        gap = AWSamplingGap()
         meter.resetBaseline()
         refresh()
     }
 
-    func sample() -> (label: String, endpoint: AWEndpoint?, reading: TrafficReading?) {
-        guard let snapshot = awSnapshot() else {
+    func sample() -> (label: String, endpoint: AWEndpoint?, reading: TrafficReading?, transient: Bool) {
+        let capture = awCapture()
+        guard let id = capture.sessionID else {
             if connected { resetSamplingBaseline() }
             connected = false
-            return ("等待 VPN 连接", nil, nil)
+            return ("等待 VPN 连接", nil, nil, false)
         }
-        let id = snapshot.id, proxyPort = snapshot.proxyPort
         connected = true
         if id != sessionID {
             resetSamplingBaseline()
@@ -134,6 +210,19 @@ final class AWMonitor {
             meteredEndpoint = nil
             meter = FlowMeter()
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let snapshot = capture.snapshot, let counters = snapshot.observation() else {
+            meter.resetBaseline()
+            if gap.retains(endpoint, in: id, at: now) {
+                return ("阿伟云 · 暂缺采样", endpoint, nil, true)
+            }
+            resetSamplingBaseline()
+            return ("阿伟云 · 暂缺采样", nil, nil, false)
+        }
+        // If the next tick returned late, expiry still requires a new proof.
+        if gap.expired(at: now) { resetSamplingBaseline() }
+        gap = AWSamplingGap()
+        let proxyPort = snapshot.proxyPort
         resultLock.lock()
         let received = result
         result = nil
@@ -170,15 +259,15 @@ final class AWMonitor {
                 resultLock.unlock()
             }
         }
-        guard let endpoint, let flows = snapshot.observation()?.flows else {
+        guard let endpoint else {
             meter.resetBaseline()
             let text = busy || Date() >= nextAttempt ? "正在识别 TCP 节点" : "等待可验证的 TCP 节点"
-            return ("阿伟云 · " + text, nil, nil)
+            return ("阿伟云 · " + text, nil, nil, false)
         }
-        let connections = flows.compactMap { flow -> Connection? in
+        let connections = counters.flows.compactMap { flow -> Connection? in
             guard endpoint.matches(flow) else { return nil }
             return Connection(id: flow.key, upload: Int64(flow.sent), download: Int64(flow.received), chains: nil, metadata: nil)
         }
-        return ("阿伟云 · TCP 节点", endpoint, meter.update(connections))
+        return ("阿伟云 · TCP 节点", endpoint, meter.update(connections), false)
     }
 }

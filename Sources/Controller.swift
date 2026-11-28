@@ -199,11 +199,60 @@ final class TestPath {
     var identity: String?
     var prepare: (() -> Void)?
     var finish: (() -> Bool)?
-    init(_ check: @escaping (Int) -> String?) { self.check = check }
+    private let recheck: ((Int) -> String?)?
+    private let session: OpaquePointer?
+    private var sessionProxy: String?
+    private var sessionNode: String?
+    private var verifiedPort: Int?
+    private var changed = false
+
+    init(_ check: @escaping (Int) -> String?) {
+        self.check = check
+        self.recheck = nil
+        self.session = nil
+    }
+
+    init(check: @escaping (Int) -> String?, recheck: @escaping (Int) -> String?) {
+        self.check = check
+        self.recheck = recheck
+        self.session = createProbeSession()
+    }
+
+    deinit { if let session { destroyProbeSession(session) } }
+
+    private func authorize(port: Int, reused: Bool) -> Int32 {
+        identity = nil
+        let previousPort = verifiedPort
+        verifiedPort = nil
+        guard ProbeBudget.current?.stopState == nil, (1...65535).contains(port) else { return 0 }
+        let node: String?
+        if reused {
+            guard previousPort == port, sessionNode != nil else { return 0 }
+            node = recheck?(port)
+        } else {
+            node = check(port)
+        }
+        guard let node, !node.isEmpty else { return 0 }
+        if recheck != nil {
+            if let prior = sessionNode, prior != node {
+                changed = true
+                return 0
+            }
+            sessionNode = node
+            verifiedPort = port
+        }
+        identity = node
+        return 1
+    }
 
     func measure(mode: Int32, proxy: String, timeout: TimeInterval? = nil,
                  isCancelled: @escaping () -> Bool = { false }) -> ProbeResult {
         identity = nil
+        if recheck != nil {
+            if let previous = sessionProxy, previous != proxy { changed = true }
+            guard !changed else { return ProbeResult(state: -3, value: 0) }
+            sessionProxy = proxy
+        }
         let limit = timeout ?? (mode == 0 ? 6 : 18)
         guard limit.isFinite, limit > 0 else { return ProbeResult(state: -4, value: 0) }
         let budget = ProbeBudget(timeout: min(60, limit), isCancelled: isCancelled)
@@ -212,7 +261,7 @@ final class TestPath {
         defer { Thread.current.threadDictionary[ProbeBudget.threadKey] = saved }
 
         let total = mode == 2 ? 4 * 1024 * 1024 : 8 * 1024 * 1024
-        let firstBytes = mode == 0 ? 0 : mode == 2 ? 128 * 1024 : 256 * 1024
+        let firstBytes = mode == 0 ? 0 : 32 * 1024
         let first = sample(mode, proxy: proxy, bytes: firstBytes, limit: budget.remaining, budget: budget)
         guard mode != 0, first.state == 0, let firstNode = identity else { return first }
 
@@ -249,14 +298,25 @@ final class TestPath {
         let left = end - ProcessInfo.processInfo.systemUptime
         if let stopped = budget.stopState { return ProbeResult(state: stopped, value: 0) }
         guard left > 0 else { return ProbeResult(state: -4, value: 0) }
-        var result = measurePathSample(mode, proxy, { raw, port in
-            guard let raw, ProbeBudget.current?.stopState == nil else { return 0 }
-            let path = Unmanaged<TestPath>.fromOpaque(raw).takeUnretainedValue()
-            path.identity = path.check(Int(port))
-            return path.identity == nil ? 0 : 1
-        }, Unmanaged.passUnretained(self).toOpaque(), max(1, Int(left * 1000)), { _ in
-            ProbeBudget.current?.isCancelled() == true ? 1 : 0
-        }, bytes)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let milliseconds = max(1, Int(left * 1000))
+        let cancelled: ProbeCancellation = { _ in ProbeBudget.current?.isCancelled() == true ? 1 : 0 }
+        if changed { return ProbeResult(state: -3, value: 0) }
+        var result: ProbeResult
+        if let session {
+            result = measurePathSampleInSession(session, mode, proxy, { raw, port, reused in
+                guard let raw else { return 0 }
+                return Unmanaged<TestPath>.fromOpaque(raw).takeUnretainedValue()
+                    .authorize(port: Int(port), reused: reused != 0)
+            }, context, milliseconds, cancelled, bytes)
+        } else {
+            result = measurePathSample(mode, proxy, { raw, port in
+                guard let raw else { return 0 }
+                return Unmanaged<TestPath>.fromOpaque(raw).takeUnretainedValue()
+                    .authorize(port: Int(port), reused: false)
+            }, context, milliseconds, cancelled, bytes)
+        }
+        if changed { result = ProbeResult(state: -3, value: 0); identity = nil }
         if result.state == 0 && finish?() == false { result.state = -3; identity = nil }
         if let stopped = budget.stopState { result = ProbeResult(state: stopped, value: 0); identity = nil }
         return result
