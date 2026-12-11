@@ -3,7 +3,14 @@ import Foundation
 struct SamplingCadence {
     private(set) var interval: TimeInterval = 1
     private var idleSeconds: TimeInterval = 0
-    var automaticLatencyInterval: TimeInterval { interval == 1 ? 60 : 180 }
+    var automaticLatencyInterval: TimeInterval {
+        switch interval {
+        case 1: return 60
+        case 20: return 600
+        default: return 180
+        }
+    }
+    var canCheckCoreActivity: Bool { interval >= 8 }
 
     mutating func observe(down: Double?, up: Double?, elapsed: TimeInterval?, forceFast: Bool = false) {
         guard !forceFast, down == 0, up == 0, let elapsed, elapsed.isFinite, elapsed > 0 else {
@@ -11,7 +18,12 @@ struct SamplingCadence {
             return
         }
         idleSeconds += elapsed
-        interval = idleSeconds >= 30 ? 5 : (idleSeconds >= 10 ? 3 : 1)
+        switch idleSeconds {
+        case 60...: interval = 20
+        case 30...: interval = 8
+        case 10...: interval = 3
+        default: interval = 1
+        }
     }
 
     mutating func reset() {

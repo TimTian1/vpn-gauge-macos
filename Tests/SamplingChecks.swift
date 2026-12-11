@@ -8,10 +8,13 @@ func checkAdaptiveSampling() {
     cadence.observe(down: 0, up: 0, elapsed: 0.25)
     expect(cadence.interval == 3, "ten measured quiet seconds slow the sampler")
     cadence.observe(down: 0, up: 0, elapsed: 20)
-    expect(cadence.interval == 5, "thirty quiet seconds enter the idle cadence")
+    expect(cadence.interval == 8 && cadence.canCheckCoreActivity, "thirty quiet seconds enter the idle cadence")
     expect(cadence.automaticLatencyInterval == 180, "automatic latency checks also back off while idle")
-    cadence.observe(down: 0, up: 0, elapsed: 11)
-    expect(cadence.interval == 5, "an extended quiet period remains at five seconds")
+    cadence.observe(down: 0, up: 0, elapsed: 29)
+    expect(cadence.interval == 8, "medium idle lasts until sixty quiet seconds")
+    cadence.observe(down: 0, up: 0, elapsed: 1)
+    expect(cadence.interval == 20 && cadence.automaticLatencyInterval == 600 && cadence.canCheckCoreActivity,
+           "deep idle requires a full minute of measured zero readings")
 
     var meter = FlowMeter()
     _ = meter.update([], at: 100)

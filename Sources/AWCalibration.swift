@@ -22,6 +22,13 @@ struct AWEndpoint: Equatable {
 // the observation is ambiguous. Group by upstream peer to support multiplexing.
 func observedPeer(before: AWObservation, during: AWObservation,
                           session: String, proxyPort: Int) -> AWEndpoint? {
+    guard let peer = handshakePeer(before: before, during: during, session: session, proxyPort: proxyPort),
+          peer.port != 443 else { return nil }
+    return peer
+}
+
+private func handshakePeer(before: AWObservation, during: AWObservation,
+                           session: String, proxyPort: Int) -> AWEndpoint? {
     guard let insideUp = during.localReceived, let insideDown = during.localSent,
           insideUp >= 240, insideDown >= 600,
           before.udpCounters == during.udpCounters else { return nil }
@@ -40,42 +47,51 @@ func observedPeer(before: AWObservation, during: AWObservation,
     // A relay must have carried at least the TLS handshake. Include lower
     // thresholds when ruling out competing peers to tolerate counter variance.
     let possible = deltas.values.filter { $0.sent >= insideUp - 220 && $0.received >= insideDown - 256 }
-    guard possible.count == 1, let v = possible.first, v.flow.peerPort != 443,
+    guard possible.count == 1, let v = possible.first,
           v.sent >= insideUp - 160, v.received >= insideDown - 160 else { return nil }
     let e = AWEndpoint(peer: v.flow.peer, port: v.flow.peerPort, session: session, proxyPort: proxyPort)
     guard !before.flows.contains(where: { !present.contains($0.key) && !e.matches($0) }) else { return nil }
     return e
 }
 
-private func inspectHandshake(before: AWObservation, port: Int, session: String, proxyPort: Int) -> AWEndpoint? {
-    guard let live = observation(in: session, localPort: port) else { return nil }
-    return observedPeer(before: before, during: live, session: session, proxyPort: proxyPort)
+enum AWCalibrationResult {
+    case confirmed(AWEndpoint)
+    case inconclusive
+    case routeChanged
 }
 
-func calibrateAW(session: String, port: Int, isCancelled: @escaping () -> Bool) -> AWEndpoint? {
+func calibrateAW(session: String, port: Int, current: AWEndpoint?,
+                 isCancelled: @escaping () -> Bool) -> AWCalibrationResult {
+    let deadline = ProcessInfo.processInfo.systemUptime + 14
     var previous: AWEndpoint?
     var matches = 0
+    var sawDifferentRoute = false
     for _ in 0..<7 {
-        guard !isCancelled() else { return nil }
+        guard !isCancelled() else { return .inconclusive }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { break }
         let capture = awCapture()
-        guard capture.sessionID == session else { return nil }
-        // A single failed kernel read is not evidence of a changed relay.
-        // Retry within the existing attempt budget without opening a socket.
+        guard capture.sessionID == session else { return .inconclusive }
         guard let before = capture.snapshot?.observation() else { continue }
         var found: AWEndpoint?
         let handshake = TestPath { sourcePort in
-            found = inspectHandshake(before: before, port: sourcePort, session: session, proxyPort: port)
-            // Calibration ends before an HTTP request or speed-test body is sent.
+            if let live = observation(in: session, localPort: sourcePort) {
+                found = handshakePeer(before: before, during: live, session: session, proxyPort: port)
+            }
+            // Calibration ends before any HTTP request or speed-test body is sent.
             return nil
         }
-        _ = handshake.measure(mode: 0, proxy: "http://127.0.0.1:\(port)", isCancelled: isCancelled)
-        guard !isCancelled() else { return nil }
-        guard let endpoint = found, awSnapshot()?.id == session else { continue }
-        matches = previous == endpoint ? matches + 1 : 1
-        previous = endpoint
-        if matches >= 3 { return endpoint }
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { break }
+        _ = handshake.measure(mode: 0, proxy: "http://127.0.0.1:\(port)",
+                              timeout: min(4, remaining), isCancelled: isCancelled)
+        guard !isCancelled() else { return .inconclusive }
+        guard let found, awSnapshot()?.id == session else { continue }
+        if let current, found != current { sawDifferentRoute = true }
+        matches = previous == found ? matches + 1 : 1
+        previous = found
+        if matches >= 3, found.port != 443, !sawDifferentRoute || found != current { return .confirmed(found) }
     }
-    return nil
+    return sawDifferentRoute ? .routeChanged : .inconclusive
 }
 
 // Start the comparison from a complete table taken before the handshake. A
@@ -191,7 +207,7 @@ struct AWSamplingGap {
 }
 
 typealias AWSample = (label: String, endpoint: AWEndpoint?, reading: TrafficReading?, transient: Bool,
-                      diagnostic: DiagnosticReason)
+                      diagnostic: DiagnosticReason, verifying: Bool, corePID: pid_t?)
 
 final class AWMonitor {
     private var sessionID: String?
@@ -199,24 +215,23 @@ final class AWMonitor {
     private var meteredEndpoint: AWEndpoint?
     private var connected = false
     private var gap = AWSamplingGap()
-    private var retryDelay: TimeInterval = 30
-    private var nextAttempt = Date.distantPast
-    private var nextVerification = Date.distantPast
+    private var retryDelay: TimeInterval = 8
+    private var nextAttempt: TimeInterval = 0
+    private var proofExpires: TimeInterval = 0
     private var meter = FlowMeter()
-    private let calibrate: (String, Int, @escaping () -> Bool) -> AWEndpoint?
+    private let calibrate: (String, Int, AWEndpoint?, @escaping () -> Bool) -> AWCalibrationResult
     private let verification = DispatchQueue(label: "VPNGauge.relayVerification", qos: .utility)
     private let resultLock = NSLock()
     private var verificationID: UUID?
-    private var result: (String, AWEndpoint?)?
+    private var result: AWCalibrationResult?
 
-    init(calibrate: @escaping (String, Int, @escaping () -> Bool) -> AWEndpoint? = calibrateAW) {
+    init(calibrate: @escaping (String, Int, AWEndpoint?, @escaping () -> Bool) -> AWCalibrationResult = calibrateAW) {
         self.calibrate = calibrate
     }
 
     func refresh() {
-        nextAttempt = .distantPast
-        nextVerification = .distantPast
-        retryDelay = 30
+        nextAttempt = 0
+        retryDelay = 8
     }
 
     // Called on the sampling queue. Old verification work notices that its
@@ -227,6 +242,7 @@ final class AWMonitor {
         result = nil
         resultLock.unlock()
         endpoint = nil
+        proofExpires = 0
         gap = AWSamplingGap()
         meter.resetBaseline()
         refresh()
@@ -234,22 +250,43 @@ final class AWMonitor {
 
     private func missingCounters(in session: String, at now: TimeInterval) -> AWSample {
         meter.missing(at: now)
-        if gap.retains(endpoint, in: session, at: now) {
-            return ("阿伟云 · 暂缺采样", endpoint, nil, true, .sampleMissing)
-        }
-        // Let an in-flight verification use its own fresh observations through
-        // a brief read failure. An expired gap still discards its result.
-        if !gap.withinGrace(at: now) { resetSamplingBaseline() }
-        return ("阿伟云 · 暂缺采样", nil, nil, false, .sampleMissing)
+        let transient = gap.retains(endpoint, in: session, at: now)
+        return ("阿伟云 · 暂缺采样", transient ? endpoint : nil, nil, transient, .sampleMissing, false, nil)
     }
 
-    func sample(_ capture: AWCapture = awCapture()) -> AWSample {
+    private func updateProof(_ result: AWCalibrationResult, at now: TimeInterval) {
+        switch result {
+        case let .confirmed(found):
+            if meteredEndpoint != found {
+                meteredEndpoint = found
+                meter = FlowMeter()
+            } else if endpoint == nil {
+                meter.resetBaseline()
+            }
+            endpoint = found
+            proofExpires = now + 360
+            nextAttempt = now + 180
+            retryDelay = 8
+        case .routeChanged:
+            endpoint = nil
+            proofExpires = 0
+            meter.resetBaseline()
+            nextAttempt = now + 8
+            retryDelay = 8
+        case .inconclusive:
+            nextAttempt = now + retryDelay
+            retryDelay = min(30, retryDelay * 2)
+        }
+    }
+
+    func sample(_ capture: AWCapture = awCapture(), at now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                allowVerification: Bool = true, deepIdle: Bool = false) -> AWSample {
         let id: String
         switch capture {
         case let .inactive(reason):
             if connected { resetSamplingBaseline() }
             connected = false
-            return ("等待 VPN 连接", nil, nil, false, reason)
+            return ("等待 VPN 连接", nil, nil, false, reason, false, nil)
         case let .missingCounters(session): id = session
         case let .verified(snapshot): id = snapshot.id
         }
@@ -260,63 +297,54 @@ final class AWMonitor {
             meteredEndpoint = nil
             meter = FlowMeter()
         }
-        let now = ProcessInfo.processInfo.systemUptime
+        if endpoint != nil && now >= proofExpires {
+            endpoint = nil
+            meter.resetBaseline()
+        }
         guard let snapshot = capture.snapshot else { return missingCounters(in: id, at: now) }
-        // If the next tick returned late, expiry still requires a new proof.
-        if gap.expired(at: now) { resetSamplingBaseline() }
-        let proxyPort = snapshot.proxyPort
+
         resultLock.lock()
         let received = result
         result = nil
-        let busy = verificationID != nil
+        var verifying = verificationID != nil
         resultLock.unlock()
-        if let received, received.0 == id {
-            if let found = received.1, meteredEndpoint != found {
-                meteredEndpoint = found
-                meter = FlowMeter()
-            } else if received.1 != endpoint {
-                meter.resetBaseline()
-            }
-            endpoint = received.1
-            nextAttempt = Date().addingTimeInterval(retryDelay)
-            retryDelay = endpoint == nil ? min(300, retryDelay * 2) : 30
-            nextVerification = Date().addingTimeInterval(180)
-        }
-        let counters: AWObservation?
-        if let endpoint { counters = snapshot.passiveCounters(for: endpoint) }
-        else { counters = snapshot.observation() }
-        guard let counters else { return missingCounters(in: id, at: now) }
-        if !gap.markValid(at: now) { meter.resetBaseline() }
-        if !busy && ((endpoint == nil && Date() >= nextAttempt) || (endpoint != nil && Date() >= nextVerification)) {
+        if let received { updateProof(received, at: now) }
+
+        let deferIdleCheck = deepIdle && endpoint != nil && retryDelay == 8 && now < proofExpires - 60
+        if !verifying && allowVerification && !deferIdleCheck && now >= nextAttempt {
             let token = UUID()
+            let current = endpoint
             resultLock.lock()
             verificationID = token
             resultLock.unlock()
+            verifying = true
             verification.async { [self] in
-                let found = calibrate(id, proxyPort) {
+                let found = calibrate(id, snapshot.proxyPort, current) {
                     self.resultLock.lock()
                     defer { self.resultLock.unlock() }
                     return self.verificationID != token
                 }
                 resultLock.lock()
                 if verificationID == token {
-                    result = (id, found)
+                    result = found
                     verificationID = nil
                 }
                 resultLock.unlock()
             }
         }
         guard let endpoint else {
-            meter.resetBaseline()
-            let identifying = busy || Date() >= nextAttempt
-            let text = identifying ? "正在识别 TCP 节点" : "等待可验证的 TCP 节点"
-            return ("阿伟云 · " + text, nil, nil, false, identifying ? .identifyingRelay : .unverifiedRelay)
+            let text = verifying ? "正在识别 TCP 节点" : "等待可验证的 TCP 节点"
+            return ("阿伟云 · " + text, nil, nil, false, verifying ? .identifyingRelay : .unverifiedRelay, verifying, nil)
         }
-        let connections = counters.flows.compactMap { flow -> Connection? in
-            guard endpoint.matches(flow) else { return nil }
-            return Connection(id: flow.key, upload: Int64(flow.sent), download: Int64(flow.received), chains: nil, metadata: nil)
+        guard let counters = snapshot.passiveCounters(for: endpoint) else {
+            return missingCounters(in: id, at: now)
         }
-        let reading = meter.update(connections)
-        return ("阿伟云 · TCP 节点", endpoint, reading, false, reading.elapsed == nil ? .baseline : .ready)
+        if !gap.markValid(at: now) { meter.resetBaseline() }
+        let connections = counters.flows.map {
+            Connection(id: $0.key, upload: Int64($0.sent), download: Int64($0.received), chains: nil, metadata: nil)
+        }
+        let reading = meter.update(connections, at: now)
+        return ("阿伟云 · TCP 节点", endpoint, reading, false, reading.elapsed == nil ? .baseline : .ready,
+                verifying, snapshot.corePID)
     }
 }

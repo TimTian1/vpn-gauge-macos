@@ -49,6 +49,7 @@ func checkRelayCalibration() {
     _ = gap.retains(expected, in: expected.session, at: 108)
     expect(!gap.markValid(at: 110), "too much time between the actual counter reads requires a fresh baseline")
     checkPassiveRelayReadings(expected)
+    checkPeriodicRelayRevalidation(expected)
     expect(match(empty, handshake) == expected, "single non-443 peer carried the handshake")
     expect(match(empty, observe([relay, direct], up: 800, down: 2000)) == nil,
            "competing port-443 flow makes the route ambiguous")
@@ -118,7 +119,7 @@ private func checkPassiveRelayReadings(_ relay: AWEndpoint) {
            baseline([table([active, active, direct]), complete]) == (false, 1),
            "baseline retry cannot exceed the budget, hide ambiguity, or follow an altered session")
 
-    let monitor = AWMonitor { _, _, _ in relay }
+    let monitor = AWMonitor { _, _, _, _ in .confirmed(relay) }
     let clean = AWCapture.verified(table([active]))
     var baseline = monitor.sample(clean)
     let deadline = ProcessInfo.processInfo.systemUptime + 2
@@ -134,4 +135,58 @@ private func checkPassiveRelayReadings(_ relay: AWEndpoint) {
     let recovered = monitor.sample(.verified(table([fresh, direct])))
     expect(recovered.diagnostic == .ready && (recovered.reading?.down ?? 0) > 0 && recovered.reading?.bytes == 30,
            "after a brief gap the next real counters recover immediately and count exactly the observed delta")
+}
+
+
+private func checkPeriodicRelayRevalidation(_ endpoint: AWEndpoint) {
+    func snapshot(_ count: Double, id: String? = nil) -> AWCapture {
+        let row = SocketRow(key: "tcp4 relay", local: nil, remote: (endpoint.peer, endpoint.port),
+                            interface: "en0", state: "Established", received: count, sent: count)
+        return .verified(AWSnapshot(id: id ?? endpoint.session, proxyPort: endpoint.proxyPort, rows: [row]))
+    }
+    func finish(_ monitor: AWMonitor, at tick: TimeInterval) -> AWSample {
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        var sample = monitor.sample(snapshot(tick), at: tick, allowVerification: false)
+        while sample.verifying && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.002)
+            sample = monitor.sample(snapshot(tick), at: tick, allowVerification: false)
+        }
+        expect(!sample.verifying, "fixture settles before its deadline")
+        return sample
+    }
+    let monitor = AWMonitor { _, _, current, _ in
+        current == nil ? .confirmed(endpoint) : .inconclusive
+    }
+    expect(monitor.sample(snapshot(100), at: 100).verifying, "startup begins by verifying the route")
+    expect(finish(monitor, at: 100).endpoint == endpoint, "initial route is confirmed")
+    expect(monitor.sample(snapshot(101), at: 101).reading?.down == 1, "live rate uses real counter differences")
+
+    _ = monitor.sample(snapshot(280), at: 280)
+    let retry = finish(monitor, at: 281)
+    expect(retry.endpoint == endpoint, "an inconclusive periodic check preserves the previously verified route")
+    expect(monitor.sample(snapshot(282), at: 282, allowVerification: false).reading?.down == 1,
+           "current counter reads continue after an inconclusive recheck")
+    _ = monitor.sample(.missingCounters(session: endpoint.session), at: 283)
+    _ = monitor.sample(.missingCounters(session: endpoint.session), at: 289)
+    let newBaseline = monitor.sample(snapshot(290), at: 290, allowVerification: false)
+    expect(newBaseline.endpoint == endpoint && newBaseline.reading?.down == nil,
+           "an extended counter gap requires a new baseline but does not discard route proof")
+    expect(monitor.sample(snapshot(291), at: 291, allowVerification: false).reading?.down == 1,
+           "fresh counters recover without waiting for another handshake")
+    let expired = monitor.sample(snapshot(461), at: 461, allowVerification: false)
+    expect(expired.endpoint == nil && expired.reading == nil, "inconclusive checks never renew the proof")
+
+    let changed = AWMonitor { _, _, current, _ in
+        current == nil ? .confirmed(endpoint) : .routeChanged
+    }
+    _ = changed.sample(snapshot(100), at: 100)
+    _ = finish(changed, at: 100)
+    expect(!changed.sample(snapshot(280), at: 280, deepIdle: true).verifying,
+           "deep idle defers routine revalidation while the proof still has ample time")
+    expect(changed.sample(snapshot(400), at: 400, deepIdle: true).verifying,
+           "revalidation resumes before the last confirmed route expires")
+    let changedSample = finish(changed, at: 401)
+    expect(changedSample.endpoint == nil && changedSample.reading == nil, "evidence of a different route stops passive attribution")
+    expect(changed.sample(snapshot(103, id: "new-session"), at: 402, allowVerification: false).reading == nil,
+           "new proxy session cannot reuse the former endpoint")
 }

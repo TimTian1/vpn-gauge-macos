@@ -21,6 +21,8 @@ private struct LiveSample {
     var reading: TrafficReading?
     var setupAction: ClashMiSetupAction?
     var transient = false
+    var verifying = false
+    var corePID: pid_t?
 }
 
 // Each instance is confined to the statistics queue (or the synchronous diagnostic).
@@ -66,7 +68,7 @@ private final class Monitor: @unchecked Sendable {
 
         // Read traffic before querying optional speed-test settings. Either API
         // can be unavailable independently; only the transfer needs a proxy port.
-        let reading = meter.update(flows, maximumInterval: FlowMeter.maximumGap)
+        let reading = meter.update(flows, maximumInterval: 25)
         let now = reading.sampledAt
         if requiresPort {
             effective.proxyPort = runtimePort.resolve(at: now, read: controller.runtimeProxyPort) ?? 0
@@ -85,7 +87,7 @@ private final class Monitor: @unchecked Sendable {
         return LiveSample(source: source, summary: config.label, diagnostic: diagnostic, reading: reading)
     }
 
-    func sample() -> LiveSample {
+    func sample(allowAWVerification: Bool = true, deepIdle: Bool = false) -> LiveSample {
         let mi = clashMiIsActive()
         if mi && previous?.client == .aw {
             tunnel.resetSamplingBaseline()
@@ -113,7 +115,7 @@ private final class Monitor: @unchecked Sendable {
             return sample
         }
         controller = nil
-        let sample = tunnel.sample()
+        let sample = tunnel.sample(allowVerification: allowAWVerification, deepIdle: deepIdle)
         let client: DiagnosticClient
         switch sample.diagnostic {
         case .sampleMissing, .identifyingRelay, .unverifiedRelay, .baseline, .ready: client = .aw
@@ -122,7 +124,7 @@ private final class Monitor: @unchecked Sendable {
         let source = ActiveSource(config: nil, endpoint: sample.endpoint, client: client)
         previous = source
         return LiveSample(source: source, summary: sample.label, diagnostic: sample.diagnostic,
-                          reading: sample.reading, transient: sample.transient)
+                          reading: sample.reading, transient: sample.transient, verifying: sample.verifying, corePID: sample.corePID)
     }
 }
 
@@ -178,6 +180,8 @@ private final class App: NSObject, NSApplicationDelegate {
     private let diagnostics = TelemetryDiagnostics()
     private let polling = DispatchQueue(label: "VPNGauge.statistics", qos: .utility)
     private var timer: Timer?
+    private var nextFullPoll: TimeInterval = 0
+    private var coreActivity: (pid: pid_t, work: UInt64)?
     private var pollingNow = false
     private var sleeping = false
     private var pollGeneration: UInt = 0
@@ -349,15 +353,32 @@ private final class App: NSObject, NSApplicationDelegate {
     @objc private func timerFired(_ fired: Timer) {
         guard timer === fired else { return }
         timer = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        if now < nextFullPoll, let coreActivity,
+           let work = awCoreWork(coreActivity.pid), work >= coreActivity.work,
+           work - coreActivity.work < 500_000 {
+            armPollTimer()
+            return
+        }
         tick()
     }
 
-    private func schedulePoll(started: TimeInterval) {
+    private func schedulePoll(started: TimeInterval, corePID: pid_t?) {
         recordInterval()
-        let wait = max(0.05, started + cadence.interval - ProcessInfo.processInfo.systemUptime)
+        coreActivity = nil
+        if cadence.canCheckCoreActivity, let corePID, let work = awCoreWork(corePID) {
+            coreActivity = (corePID, work)
+        }
+        nextFullPoll = started + cadence.interval
+        armPollTimer()
+    }
+
+    private func armPollTimer() {
+        let remaining = nextFullPoll - ProcessInfo.processInfo.systemUptime
+        let wait = max(0.05, min(remaining, coreActivity == nil ? .infinity : 2))
         let next = Timer(timeInterval: wait, target: self, selector: #selector(timerFired(_:)),
                          userInfo: nil, repeats: false)
-        next.tolerance = min(0.15, wait * 0.08)
+        next.tolerance = min(0.5, wait * 0.08)
         timer = next
         RunLoop.main.add(next, forMode: .common)
     }
@@ -369,8 +390,10 @@ private final class App: NSObject, NSApplicationDelegate {
         let generation = pollGeneration
         let started = ProcessInfo.processInfo.systemUptime
         let monitor = self.monitor
+        let allowAWVerification = schedule.worker == nil
+        let deepIdle = cadence.interval == 20
         polling.async {
-            let result = monitor.sample()
+            let result = monitor.sample(allowAWVerification: allowAWVerification, deepIdle: deepIdle)
             DispatchQueue.main.async {
                 guard !self.sleeping, self.pollGeneration == generation else {
                     self.pollingNow = false
@@ -379,7 +402,7 @@ private final class App: NSObject, NSApplicationDelegate {
                 }
                 self.receive(result)
                 self.pollingNow = false
-                self.schedulePoll(started: started)
+                self.schedulePoll(started: started, corePID: result.corePID)
             }
         }
     }
@@ -391,7 +414,8 @@ private final class App: NSObject, NSApplicationDelegate {
                 historyOrigin = nil
             }
             if let origin = sample.source.trafficOrigin { historyOrigin = origin }
-            let updateLatencyNow = source == nil || newHistory
+            let updateLatencyNow = source == nil || newHistory ||
+                (sample.source.endpoint != nil && source?.endpoint == nil && view.latency == "—")
             source = sample.source
             cadence.reset()
             view = WidgetSnapshot()
@@ -432,9 +456,11 @@ private final class App: NSObject, NSApplicationDelegate {
             view.retry = false
             probeStatus = ""
             clearCapacity()
-        } else if r != nil && !view.busy && schedule.worker == nil && Date() >= nextLatency.addingTimeInterval(cadence.automaticLatencyInterval - 60) {
+        } else if r != nil && view.canTest && !view.busy && !choosingConfig && !sample.verifying &&
+                    schedule.worker == nil && (nextLatency == .distantPast ||
+                        Date() >= nextLatency.addingTimeInterval(cadence.automaticLatencyInterval - 60)) {
             nextLatency = Date().addingTimeInterval(60)
-            if view.canTest && !choosingConfig { startTest(bandwidth: false) }
+            startTest(bandwidth: false)
         }
         paint()
     }

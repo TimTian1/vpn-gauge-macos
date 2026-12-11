@@ -148,6 +148,7 @@ struct AWSnapshot {
     let id: String
     let proxyPort: Int
     let rows: [SocketRow]
+    var corePID: pid_t? = nil
 
     // Only passive readings may ignore other peers. A completed, unrelated
     // socket sometimes appears with empty counters for one kernel snapshot.
@@ -260,7 +261,19 @@ func awCapture() -> AWCapture {
     guard rows.contains(where: {
         $0.state == "Listen" && $0.local?.port == port && $0.local.map { loopback($0.host) } == true
     }) else { return .inactive(.awListenerMismatch) }
-    return .verified(AWSnapshot(id: fingerprint, proxyPort: port, rows: rows))
+    return .verified(AWSnapshot(id: fingerprint, proxyPort: port, rows: rows, corePID: pid))
 }
 
 func awSnapshot() -> AWSnapshot? { awCapture().snapshot }
+
+// A cheap wake-up hint only. CPU time never supplies a network reading.
+func awCoreWork(_ pid: pid_t) -> UInt64? {
+    var usage = rusage_info_v0()
+    let status = withUnsafeMutablePointer(to: &usage) { pointer in
+        pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(pid, RUSAGE_INFO_V0, $0)
+        }
+    }
+    guard status == 0 else { return nil }
+    return usage.ri_user_time + usage.ri_system_time
+}
