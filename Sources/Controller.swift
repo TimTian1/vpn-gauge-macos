@@ -6,6 +6,7 @@ struct ControllerConfig: Codable, Equatable {
     var port: Int
     var secret: String
     var proxyPort: Int
+    var serviceIdentity: ClashMiFileIdentity? = nil
 
     var usable: Bool {
         return ["127.0.0.1", "::1", "localhost"].contains(host) && (1...65535).contains(port)
@@ -13,7 +14,7 @@ struct ControllerConfig: Codable, Equatable {
     var address: String { host == "::1" ? "[::1]" : host }
 
     func sameController(as other: ControllerConfig) -> Bool {
-        host == other.host && port == other.port && secret == other.secret
+        host == other.host && port == other.port && secret == other.secret && serviceIdentity == other.serviceIdentity
     }
 }
 

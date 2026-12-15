@@ -32,6 +32,7 @@ private final class Monitor: @unchecked Sendable {
     private var meter = FlowMeter()
     private var tunnel = AWMonitor()
     private var runtimePort = ClashProxyPort()
+    private var missingConfigSince: TimeInterval?
 
     func refresh() {
         runtimePort.refresh()
@@ -95,7 +96,9 @@ private final class Monitor: @unchecked Sendable {
         }
         if mi {
             let sample: LiveSample
-            switch clashMiConnection(connected: true) {
+            let connection = clashMiConnection(connected: true)
+            if connection != nil { missingConfigSince = nil }
+            switch connection {
             case let .configured(config):
                 sample = sampleClashMi(config, discoverPort: false)
             case let .service(config):
@@ -104,8 +107,13 @@ private final class Monitor: @unchecked Sendable {
                 controller = nil
                 let source = ActiveSource(config: nil, endpoint: nil, client: .clashMi)
                 if ClashMiAccess.hasSelection {
-                    sample = LiveSample(source: source, summary: "Clash Mi · 无法读取所选配置",
-                                        diagnostic: .configurationUnreadable, setupAction: .reselect)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let since = missingConfigSince ?? now
+                    missingConfigSince = since
+                    let retrying = now - since < 5
+                    sample = LiveSample(source: source,
+                                        summary: retrying ? "Clash Mi · 正在重读配置" : "Clash Mi · 无法读取所选配置",
+                                        diagnostic: .configurationUnreadable, setupAction: retrying ? nil : .reselect)
                 } else {
                     sample = LiveSample(source: source, summary: "Clash Mi · 需要连接配置",
                                         diagnostic: .needsConfiguration, setupAction: .connect)
@@ -115,6 +123,7 @@ private final class Monitor: @unchecked Sendable {
             return sample
         }
         controller = nil
+        missingConfigSince = nil
         let sample = tunnel.sample(allowVerification: allowAWVerification, deepIdle: deepIdle)
         let client: DiagnosticClient
         switch sample.diagnostic {
@@ -226,6 +235,8 @@ private final class App: NSObject, NSApplicationDelegate {
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(serviceReplaced(_:)),
+                                               name: ClashMiAccess.serviceReplaced, object: nil)
         tick()
         if CommandLine.arguments.contains("--connect-clash-mi") {
             DispatchQueue.main.async { self.chooseClashMi() }
@@ -311,6 +322,23 @@ private final class App: NSObject, NSApplicationDelegate {
         timer?.invalidate()
         timer = nil
         tick()
+    }
+
+    @objc private func serviceReplaced(_ notification: Notification) {
+        guard !sleeping, let retired = notification.object as? ClashMiFileIdentity,
+              source?.config?.serviceIdentity == retired else { return }
+        // Discard samples and transfers from the retired subscription.
+        pollGeneration &+= 1
+        invalidateProbes()
+        disarmWatchdog()
+        clearCapacity()
+        view.busy = false
+        view.canTest = false
+        view.retry = false
+        probeStatus = ""
+        summary = "Clash Mi · 正在重读配置"
+        paint()
+        sampleImmediately()
     }
 
     @objc private func willSleep() {
@@ -415,7 +443,7 @@ private final class App: NSObject, NSApplicationDelegate {
             }
             if let origin = sample.source.trafficOrigin { historyOrigin = origin }
             let updateLatencyNow = source == nil || newHistory ||
-                (sample.source.endpoint != nil && source?.endpoint == nil && view.latency == "—")
+                (sample.source.trafficOrigin != nil && source?.trafficOrigin == nil)
             source = sample.source
             cadence.reset()
             view = WidgetSnapshot()

@@ -53,7 +53,8 @@ struct ClashMiFileIdentity: Codable, Equatable {
     let birthNanoseconds: Int
 
     init?(_ entry: stat) {
-        guard entry.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard entry.st_mode & S_IFMT == S_IFREG, entry.st_uid == getuid(),
+              entry.st_nlink == 1, entry.st_mode & 0o002 == 0 else { return nil }
         device = entry.st_dev
         inode = entry.st_ino
         birthSeconds = entry.st_birthtimespec.tv_sec
@@ -91,7 +92,7 @@ func readClashMiService(at url: URL, matching expected: ClashMiFileIdentity?) ->
         return ClashMiServiceRead(identity: identity, config: nil)
     }
     let config = ControllerConfig(label: "Clash Mi", host: "127.0.0.1", port: service.control_port,
-                                  secret: service.secret, proxyPort: 0)
+                                  secret: service.secret, proxyPort: 0, serviceIdentity: identity)
     return ClashMiServiceRead(identity: identity, config: config)
 }
 

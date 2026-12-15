@@ -6,8 +6,8 @@
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleName</key><string>VPN Gauge</string>
 <key>CFBundleDisplayName</key><string>VPN 网络监测</string>
-<key>CFBundleVersion</key><string>8</string>
-<key>CFBundleShortVersionString</key><string>1.0.7</string>
+<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>1.0.8</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
