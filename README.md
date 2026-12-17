@@ -1,5 +1,7 @@
 # VPN Gauge for macOS
 
+**作者 [TimTian](https://github.com/TimTian1)** · © 2026 TimTian · [版权说明](COPYRIGHT.md)
+
 可拖动的中文桌面组件，显示 VPN 实时上下行速率、最近一分钟的走势、HTTPS 延迟和按需测得的上下行带宽。支持阿伟云和 Clash Mi，跟随系统浅色或深色外观。
 
 [下载 Apple 芯片版](Downloads/VPN-Gauge-macOS-arm64.zip) · [查看实际界面](Resources/Preview.png)
